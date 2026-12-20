@@ -1,0 +1,133 @@
+#include "pch.h"
+#include "Overlay.h"
+
+namespace {
+constexpr dui::Color kMaskBg = 0x75000000;     // 标签背景：黑 46%（Style 直用，不再乘 alpha）
+constexpr dui::Color kMaskPaint = 0xFF000000;  // 遮罩：不透明黑 + opacity 0.46f
+constexpr dui::Color kBlue = 0xFF1677FF;
+constexpr float kMaskOpacity = 0.46f;
+constexpr float kLabelFont = 10.f;           // DIP，原项目 10*dpi 物理像素
+constexpr float kLabelPad = 3.f;             // DIP，原项目 3*dpi 物理像素
+constexpr float kLabelH = 20.f;              // 标签盒高（字号 + 上下留白）
+
+// 信息框盒：绝对定位面板，flex 两轴居中盒内文本。
+// 垂直居中用框架的 flex 路径（Layout.cpp 交叉轴居中自带墨迹补偿），不手调 padding ——
+// 行盒是 DWrite 自然行高（基线在 ascent 处），行盒居中 ≠ 视觉居中，手算必偏。
+dui::Style LabelBoxStyle(float x, float y, float w, bool shown) {
+    return dui::Style()
+        .Position(dui::Position::Absolute).Left(x).Top(y)
+        .Width(w).Height(kLabelH).FlexShrink(0.f).ZIndex(1)
+        .JustifyContent(dui::Justify::Center).AlignItems(dui::Align::Center)
+        .Background(kMaskBg).CornerRadius(3.f)
+        .Visible(shown);
+}
+
+dui::Style LabelTextStyle() {
+    return dui::Style()
+        .FlexShrink(0.f)
+        .FontSize(kLabelFont).Color(0xFFFFFFFF).LineHeight(1.f);
+}
+}
+
+std::array<dui::Vec2, 8> HandlePoints(const dui::Rect& r) {
+    const float lx = r.x, rx = r.Right(), ty = r.y, by = r.Bottom();
+    const float mx = r.x + r.w / 2.f, my = r.y + r.h / 2.f;
+    return {
+        dui::Vec2{lx, my}, dui::Vec2{mx, ty}, dui::Vec2{rx, my}, dui::Vec2{mx, by},
+        dui::Vec2{lx, ty}, dui::Vec2{rx, ty}, dui::Vec2{rx, by}, dui::Vec2{lx, by},
+    };
+}
+
+Overlay::Overlay() {
+    label_ = AddChild<dui::Panel>(LabelBoxStyle(0.f, 0.f, 1.f, false));
+    labelText_ = label_->AddChild<dui::Text>(LabelTextStyle());
+    labelText_->SetText(L"");
+}
+
+void Overlay::UpdateLabel(float scale) {
+    if (!label_) return;
+    if (!showLabel || selDip.w <= 0.f || selDip.h <= 0.f) {
+        label_->SetStyle(LabelBoxStyle(0.f, 0.f, 1.f, false));
+        return;
+    }
+    const int x = static_cast<int>(std::lround(selDip.x * scale));
+    const int y = static_cast<int>(std::lround(selDip.y * scale));
+    const int r = static_cast<int>(std::lround(selDip.Right() * scale));
+    const int b = static_cast<int>(std::lround(selDip.Bottom() * scale));
+    const int w = r - x, h = b - y;
+    wchar_t buf[128];
+    swprintf_s(buf, L"X:%d Y:%d R:%d B:%d W:%d H:%d", x, y, r, b, w, h);
+    labelText_->SetText(buf);
+
+    // 宽度用框架测量（MeasureTextRun 与排版走同一个 DWrite 引擎，LineHeight(1.f)
+    // 同口径），不再按字符数估算。注意 MeasureTextRun 的字号参数是**物理像素**
+    // （内部按 fontSizePx/scale 转回 DIP 排版），与 dui::Text 的 FontSize(DIP)
+    // 对齐必须乘 scale —— 不乘的话缩放 ≠ 100% 时量出来的宽度偏小，
+    // 信息框装不下文字就换行。
+    const float sc = scale > 0.f ? scale : 1.f;
+    const float textWDip = dui::graphics::MeasureTextRun(buf, kLabelFont * sc, sc).x / sc;
+    const float labelW = textWDip + kLabelPad * 2.f;
+    float lx = selDip.x;
+    float ly = selDip.y - kLabelPad - kLabelH - kLabelPad;  // 紧贴选区上方
+    if (ly < 0.f) {  // 顶出窗口上边时折回选区内部（原项目 makeLayout 同款）
+        lx = selDip.x + kLabelPad;
+        ly = selDip.y + kLabelPad;
+    }
+    label_->SetStyle(LabelBoxStyle(lx, ly, labelW, true));
+}
+
+void Overlay::OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx, float scale) {
+    (void)ctx;
+    if (selDip.w <= 0 || selDip.h <= 0) return;
+
+    if (drawMask) {
+        // 四块半透明黑遮罩：选区内部保持挖空（原项目 CutMask::paint 的四块 FillRectangle）。
+        const dui::Rect b = Bounds();
+        const float winR = b.Right(), winB = b.Bottom();
+        auto maskRect = [&](dui::Rect r) {
+            p.FillRoundedRect(r, 0.f, kMaskPaint, kMaskOpacity, scale);
+        };
+        maskRect({ b.x, b.y, b.w, std::max(0.f, selDip.y - b.y) });                     // 上
+        maskRect({ b.x, selDip.Bottom(), b.w, std::max(0.f, winB - selDip.Bottom()) }); // 下
+        maskRect({ b.x, selDip.y, std::max(0.f, selDip.x - b.x), selDip.h });           // 左
+        maskRect({ selDip.Right(), selDip.y, std::max(0.f, winR - selDip.Right()), selDip.h }); // 右
+
+        // 蓝框：原项目 strokeWidth = 2*dpi（物理），换算成 DIP 宽度即 2 DIP。
+        p.StrokeRoundRect(selDip, 0.f, 2.f, kBlue, scale);
+    }
+
+    // 尺寸信息框不在 OnPaint 画：label_ 是绝对定位的 DUI Panel（背景/圆角走
+    // 通用 DrawBackground），文本居中由其 flex 布局完成。以下只画选区的
+    // 8 个拖拽夹点方块（与信息框无关）。
+    if (!showHandles) return;
+    if (!handles.empty()) {
+        // 形状专属夹点：箭头/直线 = 起终点、序号 = 圆心等（对齐目标项目）。
+        for (const auto& pt : handles) {
+            dui::Rect box{ pt.x - 3.f, pt.y - 3.f, 6.f, 6.f };
+            p.StrokeRoundRect(box, 0.f, 1.f, 0xFF000000, scale);
+        }
+        return;
+    }
+    // 默认：包围盒 8 夹点。把手沿用原项目 ShapeBase::brushDragger：6*dpi 黑色空心方块。
+    const auto pts = HandlePoints(selDip);
+    for (const auto& pt : pts) {
+        dui::Rect box{ pt.x - 3.f, pt.y - 3.f, 6.f, 6.f };
+        p.StrokeRoundRect(box, 0.f, 1.f, 0xFF000000, scale);
+    }
+}
+
+int Overlay::HitHandle(dui::Vec2 pt, float tol) const {
+    if (!handles.empty()) {
+        for (size_t i = 0; i < handles.size(); ++i) {
+            if (std::fabs(pt.x - handles[i].x) <= tol && std::fabs(pt.y - handles[i].y) <= tol)
+                return static_cast<int>(i);
+        }
+        return -1;
+    }
+    const auto pts = HandlePoints(selDip);
+    for (int i = 0; i < 8; ++i) {
+        if (std::fabs(pt.x - pts[i].x) <= tol && std::fabs(pt.y - pts[i].y) <= tol)
+            return i;
+    }
+    return -1;
+}

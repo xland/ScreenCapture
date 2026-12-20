@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{6c1f4a2e-9d83-4b17-8e5a-3f2c7d9b0a41}</ProjectGuid>
+    <RootNamespace>ScreenCapture</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <!-- 直接构建 .vcxproj 且未指定平台时默认 x64（本工程与 DUI 只有 x64 配置） -->
+  <PropertyGroup>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <!-- 所有产物（含中间文件）统一放 Build\ScreenCapture\<配置> -->
+  <PropertyGroup>
+    <OutDir>$(SolutionDir)Build\ScreenCapture\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)Build\Temp\ScreenCapture\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <!-- DUI 编译基线：C++20 / /MT|/MTd / 关异常与 RTTI / UTF-8 等 -->
+  <Import Project="..\DUI\DUI.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\DUI\;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions Condition="'$(Configuration)'=='Debug'">_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(Configuration)'=='Release'">NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <!-- 体积优化（不损执行效率）：函数级链接 + 内联扩展，链接期剔除未引用/折叠相同代码 -->
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <!-- 静态链接 DUI（无工程引用）：lib 路径直指 DUI 自己的产物目录。
+           注意：DUI 改动后要先单独重编 DUI（其自身解决方案/工程），再编本工程。 -->
+      <AdditionalLibraryDirectories>$(ProjectDir)..\DUI\DUI\Build\DUI\$(Configuration)\;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>DUI.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <Link Condition="'$(Configuration)'=='Release'">
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="Src\pch.h" />
+    <ClInclude Include="Src\CustomPrograms.h" />
+    <ClInclude Include="Src\BitmapImage.h" />
+    <ClInclude Include="Src\Raster.h" />
+    <ClInclude Include="Src\EditorDoc.h" />
+    <ClInclude Include="Src\Shape.h" />
+    <ClInclude Include="Src\ShapeRenderer.h" />
+    <ClInclude Include="Src\ShapeLayer.h" />
+    <ClInclude Include="Src\Overlay.h" />
+    <ClInclude Include="Src\Toolbar.h" />
+    <ClInclude Include="Src\Picker.h" />
+    <ClInclude Include="Src\PinnedWindow.h" />
+    <ClInclude Include="Src\MainWindow.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="Src\pch.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="Src\CustomPrograms.cpp" />
+    <ClCompile Include="Src\Raster.cpp" />
+    <ClCompile Include="Src\EditorDoc.cpp" />
+    <ClCompile Include="Src\Shape.cpp" />
+    <ClCompile Include="Src\ShapeRenderer.cpp" />
+    <ClCompile Include="Src\ShapeLayer.cpp" />
+    <ClCompile Include="Src\Overlay.cpp" />
+    <ClCompile Include="Src\Toolbar.cpp" />
+    <ClCompile Include="Src\Picker.cpp" />
+    <ClCompile Include="Src\PinnedWindow.cpp" />
+    <ClCompile Include="Src\MainWindow.cpp" />
+    <ClCompile Include="Src\main.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="Res\Resource.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Font Include="Res\iconfont.ttf" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+</Project>

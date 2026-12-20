@@ -1,0 +1,38 @@
+#include "winres.h"
+
+// 图标字体（来自目标项目 ScreenCapture 的 iconfont.ttf，族名 "icon"）。
+// 以 RCDATA 嵌入 exe，运行时由 dui::LoadFontFamilyFromResource(L"IDR_FONT")
+// 从内存装入 DirectWrite，取回族名后交给 dui::Icon::SetGlyph 渲染 PUA 码位。
+IDR_FONT RCDATA "iconfont.ttf"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1, 0, 0, 0
+PRODUCTVERSION 1, 0, 0, 0
+FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+    FILEFLAGS 0x1L
+#else
+    FILEFLAGS 0x0L
+#endif
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "LiuXiaolun"
+            VALUE "FileDescription", "ScreenCapture"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "ScreenCapture.exe"
+            VALUE "OriginalFilename", "ScreenCapture.exe"
+            VALUE "ProductName", "ScreenCapture"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
