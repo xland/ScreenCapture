@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "MainWindow.h"
 #include "Picker.h"
+#include "CustomPrograms.h"
 
 namespace {
 // 坐标口径：全屏窗口原点、客户区原点、整屏底图(screen_)原点三者都对齐"虚拟桌面原点"，
@@ -54,6 +55,15 @@ MainWindow::MainWindow()
       }) {}
 
 void MainWindow::OnCreate() {
+    // 自定义绘制程序必须在首帧渲染前启用：AddWindow 会在 Show 之前先渲染并
+    // Present 首帧（否则窗口会先显示一块白色占位再被内容替换），底图走的是
+    // sc.image 程序，晚启用会让首帧丢失图像。
+    {
+        dui::String err;
+        if (!sc::EnableCustomPrograms(*this, err)) {
+            OutputDebugStringW((L"[ScreenCapture] custom programs failed: " + err + L"\n").c_str());
+        }
+    }
     const dui::Rect vb = dui::Screen::VirtualBounds();
     virtual_ = vb;
     SetBoundsPx(vb);
@@ -155,11 +165,43 @@ void MainWindow::RefreshBase() {
         shapeLayer_->Set(dui::Prop::Visible, true);
     }
     LayoutLayers();
+    RefreshShapes();   // 底图纹理 / 选区变了 → 马赛克下垫图跟着刷新
 }
 
 // 标记变了：只让形状层重绘（GPU），底图与纹理都不动。
 void MainWindow::RefreshShapes() {
-    if (shapeLayer_) shapeLayer_->InvalidatePaint();
+    if (!shapeLayer_) return;
+    RebuildMosaicUnderlaysIfNeeded();
+    shapeLayer_->InvalidatePaint();
+}
+
+// 马赛克采样要计入它下方已绘的元素（文本 / 矩形 / 椭圆等）：离屏渲染
+// "底图 + 该马赛克之前的全部形状"作为它的采样纹理。按缓存键判断是否需要重建。
+void MainWindow::RebuildMosaicUnderlaysIfNeeded() {
+    if (!shapeLayer_) return;
+    const bool ready = stage_ == Stage::Marking && mark_ && shot_ && !doc_.base.empty() &&
+                       mark_->TextureId() != 0 && shot_->TextureId() != 0;
+    if (!ready) {
+        if (mosaicUnderlayKeyValid_) {
+            shapeLayer_->SetMosaicUnderlays(sc::MosaicUnderlaySet{});
+            mosaicUnderlayKeyValid_ = false;
+        }
+        return;
+    }
+    const sc::Shape* draftForUnderlay =
+        (drawing_ && draft_.tool == sc::Tool::Mosaic) ? &draft_ : nullptr;
+    const uint64_t key = sc::MosaicUnderlayHash(
+        doc_.shapes, mark_->TextureId(), doc_.base.w, doc_.base.h,
+        shot_->TextureId(), screen_.w, screen_.h, SelOriginPx(),
+        draftForUnderlay != nullptr);
+    if (mosaicUnderlayKeyValid_ && key == mosaicUnderlayKey_) return;
+    sc::MosaicUnderlaySet under;
+    sc::BuildMosaicUnderlays(*this, mark_->TextureId(), doc_.base.w, doc_.base.h,
+                             shot_->TextureId(), screen_.w, screen_.h, SelOriginPx(),
+                             doc_.shapes, draftForUnderlay, under);
+    shapeLayer_->SetMosaicUnderlays(std::move(under));
+    mosaicUnderlayKey_ = key;
+    mosaicUnderlayKeyValid_ = true;
 }
 
 void MainWindow::PreviewSelectionCrop() {
@@ -593,6 +635,42 @@ void MainWindow::AppendExtendTrail(dui::Vec2 p, dui::Vec2 anchor) {
     extendTrail_.push_back(p);
 }
 
+void MainWindow::ExtendFreePath(sc::Shape& sh, bool first, float px, float py) {
+    if (sh.pts.size() >= 2) {
+        const bool straight = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (straight) {
+            extendTrail_.clear();     // 切到直线：丢掉已累积的自由延伸
+            if (first) sh.pts.front() = { px, py };
+            else       sh.pts.back()  = { px, py };
+        } else {
+            // 锚点取拖拽开始时的原端点（shapeBackup_），避免把延伸轨迹本身当锚点
+            const dui::Vec2 anchor = first ? shapeBackup_.pts.front()
+                                           : shapeBackup_.pts.back();
+            AppendExtendTrail({ px, py }, anchor);
+            std::vector<dui::Vec2> pts;
+            pts.reserve(shapeBackup_.pts.size() + extendTrail_.size());
+            if (first) {
+                // 首端延伸：轨迹是按时间顺序记的，倒序插到路径最前
+                for (auto it = extendTrail_.rbegin(); it != extendTrail_.rend(); ++it)
+                    pts.push_back(*it);
+            }
+            for (const auto& q : shapeBackup_.pts) pts.push_back(q);
+            if (!first) {
+                for (const auto& q : extendTrail_) pts.push_back(q);
+            }
+            sh.pts = std::move(pts);
+        }
+        // 端点字段同步镜像（夹点 / 命中 / 包围盒都按起终点读）
+        sh.x0 = int(std::lround(sh.pts.front().x));
+        sh.y0 = int(std::lround(sh.pts.front().y));
+        sh.x1 = int(std::lround(sh.pts.back().x));
+        sh.y1 = int(std::lround(sh.pts.back().y));
+    } else {
+        if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
+        else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
+    }
+}
+
 void MainWindow::FinishSelection() {
     if (selDip_.w < 0) { selDip_.x += selDip_.w; selDip_.w = -selDip_.w; }
     if (selDip_.h < 0) { selDip_.y += selDip_.h; selDip_.h = -selDip_.h; }
@@ -746,7 +824,7 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
             selectedShape_ = idx;
             if (dblClick && (doc_.shapes[idx].tool == sc::Tool::Text ||
                              doc_.shapes[idx].tool == sc::Tool::Number)) {
-                StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx);
+                StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx, e.pos);
                 e.handled = true;
                 return;
             }
@@ -803,7 +881,7 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
             selectedShape_ = idx0;
             if (dblClick && (doc_.shapes[idx0].tool == sc::Tool::Text ||
                              doc_.shapes[idx0].tool == sc::Tool::Number)) {
-                StartTextInput({ float(doc_.shapes[idx0].x0), float(doc_.shapes[idx0].y0) }, idx0);
+                StartTextInput({ float(doc_.shapes[idx0].x0), float(doc_.shapes[idx0].y0) }, idx0, e.pos);
                 e.handled = true;
                 return;
             }
@@ -836,7 +914,7 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
                 shapeDownBounds = shapeBackup_.Bounds();
                 UpdateShapeOverlay();
             } else {
-                StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx);
+                StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx, e.pos);
             }
             e.handled = true;
             return;
@@ -866,6 +944,7 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
     }
     // 草稿交给形状层：拖拽过程中的实时预览由 GPU 画
     if (shapeLayer_) shapeLayer_->SetDraft(&draft_);
+    RefreshShapes();   // 草稿是马赛克 → 生成它的下垫采样纹理
     e.handled = true;
 }
 
@@ -917,51 +996,18 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
                 else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
                 break;
             case sc::Tool::Line:
-                // 自由路径的端点拖拽：
-                //   默认 → 把鼠标轨迹接在路径的一端（尾端后接 / 首端前插），
-                //     相当于"在这条自由路径的一端继续画自由路径"；
-                //   按住 Shift → 端点直接跟到鼠标（那一段是直线）。
-                if (sh.pts.size() >= 2) {
-                    const bool straight = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                    if (straight) {
-                        extendTrail_.clear();     // 切到直线：丢掉已累积的自由延伸
-                        if (first) sh.pts.front() = { px, py };
-                        else       sh.pts.back()  = { px, py };
-                    } else {
-                        const dui::Vec2 anchor = first ? shapeBackup_.pts.front()
-                                                      : shapeBackup_.pts.back();
-                        AppendExtendTrail({ px, py }, anchor);
-                        std::vector<dui::Vec2> pts;
-                        pts.reserve(shapeBackup_.pts.size() + extendTrail_.size());
-                        if (first) {
-                            // 首端延伸：轨迹是按时间顺序记的，倒序插到路径最前
-                            for (auto it = extendTrail_.rbegin(); it != extendTrail_.rend(); ++it)
-                                pts.push_back(*it);
-                        }
-                        for (const auto& q : shapeBackup_.pts) pts.push_back(q);
-                        if (!first) {
-                            for (const auto& q : extendTrail_) pts.push_back(q);
-                        }
-                        sh.pts = std::move(pts);
-                    }
-                    // 端点字段同步镜像（夹点 / 命中 / 包围盒都按起终点读）
-                    sh.x0 = int(std::lround(sh.pts.front().x));
-                    sh.y0 = int(std::lround(sh.pts.front().y));
-                    sh.x1 = int(std::lround(sh.pts.back().x));
-                    sh.y1 = int(std::lround(sh.pts.back().y));
-                } else {
-                    if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
-                    else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
-                }
+                // 自由路径的端点拖拽：继续画自由路径 / Shift 直线（见 ExtendFreePath）
+                ExtendFreePath(sh, first, px, py);
                 break;
             case sc::Tool::Mosaic:
             case sc::Tool::Eraser:
                 if (shapeBackup_.filled) {
                     if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
                     else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
-                } else if (!sh.pts.empty()) {
-                    if (first) sh.pts.front() = { px, py };
-                    else       sh.pts.back()  = { px, py };
+                } else {
+                    // 涂抹模式：端点拖拽与自由路径线条同一语义 —— 继续画自由路径
+                    //（Shift 直线），而不是把首/尾点直接拉过去连成一条直线。
+                    ExtendFreePath(sh, first, px, py);
                 }
                 break;
             case sc::Tool::Number:
@@ -1183,7 +1229,7 @@ bool MainWindow::OnKey(dui::KeyEvent& e) {
     return false;
 }
 
-void MainWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
+void MainWindow::StartTextInput(dui::Vec2 posImg, int existingShape, dui::Vec2 clickDip) {
     CommitTextInput();              // 已有编辑器开着就先落账（正常流程到不了这）
     editingText_ = true;
     editingShape_ = existingShape;
@@ -1212,6 +1258,7 @@ void MainWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
     //          点框外 / Esc / 窗口失焦提交（失焦 → OnBlur 统一收口）；
     //   序号 = 单行 TextBox —— 回车提交。
     // 提交时序号解析失败保持原值；文本清空提交 = 删形状（原项目"空文本不留痕"）。
+    dui::TextBox* box = nullptr;
     if (isNumber) {
         auto* tb = Root()->AddChild<dui::TextBox>(NumberEditorStyle(pos, fsDip, color));
         tb->SetText(text);
@@ -1224,6 +1271,7 @@ void MainWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
         });
         textEditor_ = tb;
         textReader_ = [tb] { return tb->GetText(); };
+        box = tb;
     } else {
         // 多行编辑框带 Padding(上下3/左右6)：框锚点 = 文字原点 − padding，编辑态
         // 文字仍从 textPosImg_/形状 (x0,y0) 起画，与提交态 DrawTextRun 一致。
@@ -1251,8 +1299,14 @@ void MainWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
         });
         textEditor_ = ta;
         textReader_ = [ta] { return ta->GetText(); };
+        box = ta;
     }
     dui::SetFocus(textEditor_);
+    // 再编辑：光标落在鼠标点击处（点击事件落在画布上、新建的编辑器收不到，不设的
+    // 话取得焦点时默认落在文末）。排版未就绪时由 TextBox 记下坐标、首帧排版后落位。
+    if (existingShape >= 0 && box != nullptr && clickDip.x >= 0.f && clickDip.y >= 0.f) {
+        box->SetCaretFromPoint(clickDip);
+    }
     // 再编辑期间画布上先"擦掉"该文本，由编辑器呈现（原项目 ShapeText::paint 的
     // isEditing 分支）；序号编辑框叠在圆上，圆要留着。
     if (shapeLayer_) {
@@ -1440,7 +1494,11 @@ void MainWindow::DoPin() {
     // 不再合成整图：钉窗拿到的是「底图 + 形状列表」，由它自己的形状层画标记
     // （与编辑期同一条 GPU 路径）。这里只把文档交出去。
     EditorDoc copy = doc_;
-    onPin(std::move(copy));
+    // 就地钉图：选区在屏幕上的物理像素矩形一起交出去（虚拟桌面坐标；
+    // 主窗口客户区原点 = 虚拟桌面原点，见文件头坐标口径）。
+    const dui::Rect sp = SelPx();
+    const dui::Rect selScreen{ virtual_.x + sp.x, virtual_.y + sp.y, sp.w, sp.h };
+    onPin(std::move(copy), selScreen);
     Close();
 }
 

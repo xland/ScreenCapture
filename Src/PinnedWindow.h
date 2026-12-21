@@ -74,6 +74,10 @@ private:
     void DoSave();
     void DoCopy();
     void ApplyDoc();
+    void RefreshShapes();      // 形状 / 底图变了：刷新马赛克下垫图并重绘形状层
+    void RebuildMosaicUnderlaysIfNeeded();
+    uint64_t mosaicUnderlayKey_ = 0;
+    bool mosaicUnderlayKeyValid_ = false;
     void SetTool(sc::Tool tool);
     void ClearShapeSelection();
     void UpdateShapeOverlay();
@@ -87,7 +91,10 @@ private:
     dui::Rect ImageRectDip() const;      // 底图实际显示矩形（客户区绝对 DIP）
     dui::Vec2 ClientToImage(dui::Vec2 pDip) const;
     dui::Rect ImageToClientRect(const dui::Rect& img) const;
-    void StartTextInput(dui::Vec2 posImg, int existingShape = -1);
+    // clickDip：再编辑时鼠标点击的客户区 DIP 位置；有效（>=0）则光标落到点击处。
+    // 默认 {-1,-1} = 无点击位置（新建在文首、再编辑在文末）。
+    void StartTextInput(dui::Vec2 posImg, int existingShape = -1,
+                        dui::Vec2 clickDip = dui::Vec2{ -1.f, -1.f });
     void CommitTextInput();
 
     void OnGripDown(dui::PointerEvent&);

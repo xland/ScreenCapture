@@ -13,5 +13,7 @@ void ShapeLayer::OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx
     c.srcTexH = texH_;
     c.srcOriginPx = srcOriginPx_;
     c.skipIndex = editingIndex_;
+    if (!underlays_.samples.empty()) c.mosaicSamples = &underlays_.samples;
+    c.draftMosaicSample = underlays_.draftSample;
     sc::EmitShapes(p, doc_->shapes, draft_, c);
 }

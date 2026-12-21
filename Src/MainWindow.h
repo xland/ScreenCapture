@@ -13,7 +13,8 @@ class MainWindow final : public dui::Window {
 public:
     MainWindow();
 
-    std::function<void(EditorDoc&&)> onPin;
+    // 参数 2 = 选区在屏幕上的物理像素矩形（虚拟桌面坐标），钉窗按它就位。
+    std::function<void(EditorDoc&&, dui::Rect selScreenPx)> onPin;
     std::function<void()> onExit;
 
     dui::Rect VirtualBounds() const noexcept { return virtual_; }
@@ -110,6 +111,11 @@ private:
     void GrabScreen();
     void RefreshBase();        // 底图变了：重新上传原图（拖动标记时不走这里）
     void RefreshShapes();      // 标记变了：只让形状层重绘（GPU）
+    // 马赛克下垫采样纹理（底图 + 该马赛克下方已绘元素）按需重建：
+    // 形状 / 底图 / 默认采样上下文变化才做离屏合成，其余（如草稿路径移动）跳过。
+    void RebuildMosaicUnderlaysIfNeeded();
+    uint64_t mosaicUnderlayKey_ = 0;
+    bool mosaicUnderlayKeyValid_ = false;
     void PreviewSelectionCrop();
     void ApplyDoc();
     void LayoutLayers();
@@ -152,6 +158,12 @@ private:
     // 往"端点延伸轨迹"里追加一点：与上一个点（首个点与锚点）距离不足 1 图像
     // 像素的抖动丢掉 —— 鼠标事件比像素密，不滤会让路径堆满重合点。
     void AppendExtendTrail(dui::Vec2 p, dui::Vec2 anchor);
+    // 自由路径端点拖拽（线条 / 涂抹笔画共用）：
+    //   默认 → 把鼠标轨迹接在路径的一端（尾端后接 / 首端前插），等于在这条
+    //     自由路径的一端继续画自由路径；
+    //   按住 Shift → 端点直接跟到鼠标（那一段是直线）。
+    // px/py 为鼠标的图像坐标（相对选区左上角）；同时同步 x0/y0/x1/y1 端点字段。
+    void ExtendFreePath(sc::Shape& sh, bool first, float px, float py);
 
     void CopyColor(bool hex, bool rgb, bool cmyk);
     dui::Vec2 CursorImagePt() const;
@@ -165,7 +177,11 @@ private:
     void DoPin();
     void DoSave();
     void DoCopy();
-    void StartTextInput(dui::Vec2 posImg, int existingShape = -1);
+    // clickDip：再编辑时鼠标点击的客户区 DIP 位置；有效（>=0）则光标落到点击处
+    //（点击事件落在画布 / 图像上，新建的编辑器收不到，靠它把落点传进去）。
+    // 默认 {-1,-1} = 无点击位置：新建在文首、再编辑在文末。
+    void StartTextInput(dui::Vec2 posImg, int existingShape = -1,
+                        dui::Vec2 clickDip = dui::Vec2{ -1.f, -1.f });
     void CommitTextInput();   // 读回文字 → 生成/更新 Text 形状 → 销毁编辑器
     // 编辑中压在多行编辑框边缘带（Tunnel 相位，抢在 TextBox 光标定位之前）：
     // 提交当前编辑（文字画回画布）并转入拖动移动 —— 原项目 ShapeText::mouseDown

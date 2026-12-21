@@ -1,8 +1,6 @@
 #pragma once
 
 #include <windows.h>
-#include <wincodec.h>
-#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>

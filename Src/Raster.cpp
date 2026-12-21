@@ -77,67 +77,16 @@ std::tuple<int, int, int> Raster::GetRGB(int x, int y) const noexcept {
 
 bool Raster::Save(const wchar_t* path, ImageFormat fmt) const {
     if (empty() || path == nullptr || !*path) return false;
-    using Microsoft::WRL::ComPtr;
-    const HRESULT co = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool uninit = (co == S_OK);
-    bool ok = false;
-    do {
-        ComPtr<IWICImagingFactory> factory;
-        if (FAILED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                      IID_PPV_ARGS(&factory)))) break;
-        ComPtr<IWICStream> stream;
-        if (FAILED(factory->CreateStream(&stream))) break;
-        if (FAILED(stream->InitializeFromFilename(path, GENERIC_WRITE))) break;
-        GUID container = GUID_ContainerFormatPng;
-        if (fmt == ImageFormat::Jpeg) container = GUID_ContainerFormatJpeg;
-        else if (fmt == ImageFormat::Bmp) container = GUID_ContainerFormatBmp;
-        ComPtr<IWICBitmapEncoder> encoder;
-        if (FAILED(factory->CreateEncoder(container, nullptr, &encoder))) break;
-        if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) break;
-
-        ComPtr<IWICBitmapFrameEncode> frame;
-        ComPtr<IPropertyBag2> props;
-        if (FAILED(encoder->CreateNewFrame(&frame, &props))) break;
-        if (FAILED(frame->Initialize(props.Get()))) break;
-        if (FAILED(frame->SetSize(static_cast<UINT>(w), static_cast<UINT>(h)))) break;
-
-        WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
-        UINT stride = static_cast<UINT>(w) * 4;
-        const uint8_t* data = px.data();
-        std::vector<uint8_t> bgr;
-        if (fmt == ImageFormat::Jpeg) {
-            // JPEG 编码器需要 24bppBGR；自行去掉 alpha 并按 4 字节行对齐。
-            pf = GUID_WICPixelFormat24bppBGR;
-            stride = ((static_cast<UINT>(w) * 3 + 3) / 4) * 4;
-            bgr.resize(static_cast<size_t>(stride) * h);
-            for (int y = 0; y < h; ++y) {
-                const uint8_t* s = px.data() + static_cast<size_t>(y) * w * 4;
-                uint8_t* d = bgr.data() + static_cast<size_t>(y) * stride;
-                for (int x = 0; x < w; ++x) {
-                    d[x * 3] = s[x * 4];
-                    d[x * 3 + 1] = s[x * 4 + 1];
-                    d[x * 3 + 2] = s[x * 4 + 2];
-                }
-            }
-            data = bgr.data();
-        }
-        if (FAILED(frame->SetPixelFormat(&pf))) break;
-        if (fmt == ImageFormat::Jpeg && props) {
-            PROPBAG2 bag{};
-            bag.pstrName = const_cast<wchar_t*>(L"ImageQuality");
-            VARIANT var{};
-            var.vt = VT_R4;
-            var.fltVal = 0.92f;
-            props->Write(1, &bag, &var);
-        }
-        if (FAILED(frame->WritePixels(static_cast<UINT>(h), stride,
-                                      stride * static_cast<UINT>(h),
-                                      const_cast<uint8_t*>(data)))) break;
-        if (FAILED(frame->Commit())) break;
-        ok = SUCCEEDED(encoder->Commit());
-    } while (false);
-    if (uninit) ::CoUninitialize();
-    return ok;
+    dui::graphics::DecodedImage img;
+    img.width = static_cast<uint32_t>(w);
+    img.height = static_cast<uint32_t>(h);
+    img.pixels = px;
+    auto ef = dui::graphics::ImageEncodeFormat::Png;
+    if (fmt == ImageFormat::Jpeg) ef = dui::graphics::ImageEncodeFormat::Jpeg;
+    else if (fmt == ImageFormat::Bmp) ef = dui::graphics::ImageEncodeFormat::Bmp;
+    dui::graphics::ImageEncodeOptions opts;
+    opts.jpegQuality = 0.92f;  // 沿用原导出质量
+    return dui::graphics::SaveImageFile(path, img, ef, opts);
 }
 
 bool Raster::CopyToClipboard() const {

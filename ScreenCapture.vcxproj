@@ -67,7 +67,7 @@
       <!-- 静态链接 DUI（无工程引用）：lib 路径直指 DUI 自己的产物目录。
            注意：DUI 改动后要先单独重编 DUI（其自身解决方案/工程），再编本工程。 -->
       <AdditionalLibraryDirectories>$(ProjectDir)..\DUI\DUI\Build\DUI\$(Configuration)\;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>DUI.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>DUI.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Link Condition="'$(Configuration)'=='Release'">
       <EnableCOMDATFolding>true</EnableCOMDATFolding>

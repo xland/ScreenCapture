@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "PinnedWindow.h"
+#include "CustomPrograms.h"
 
 namespace {
 constexpr wchar_t kGlyphPin = L'\uE6A2';    // 原项目 ToolLong 的钉图字形
@@ -53,7 +54,20 @@ PinnedWindow::PinnedWindow(const dui::Rect& boundsPx, EditorDoc&& doc)
 }
 
 void PinnedWindow::OnCreate() {
-    SetBoundsPx(boundsPx_);
+    // 首帧在 AddWindow 内 Show 之前渲染：自定义程序必须提前就绪（底图走 sc.image）。
+    {
+        dui::String err;
+        if (!sc::EnableCustomPrograms(*this, err)) {
+            OutputDebugStringW((L"[ScreenCapture] custom programs failed: " + err + L"\n").c_str());
+        }
+    }
+    // 就位：boundsPx_ = 底图在屏幕上的目标矩形（物理像素，即选区原位）。
+    // 蓝边加在目标矩形外侧，使窗口内的图像内容恰好盖住原选区；边框宽
+    // kBorder DIP → 按目标位置所在显示器的 DPI 换算成物理像素。
+    const float targetScale = dui::Screen::FromPoint(boundsPx_.x, boundsPx_.y).dpi / 96.f;
+    const float bp = kBorder * targetScale;
+    SetBoundsPx(dui::Rect{ boundsPx_.x - bp, boundsPx_.y - bp,
+                           boundsPx_.w + bp * 2.f, boundsPx_.h + bp * 2.f });
     dui::Panel* root = Root();
     root->SetStyle(dui::Style().Background(kBlue).AppRegion(dui::AppRegion::NoDrag));
 
@@ -72,8 +86,8 @@ void PinnedWindow::OnCreate() {
         .Width(iw).Height(ih).ZIndex(1));
     shapeLayer_->SetDoc(&doc_);
     shapeLayer_->SetSourceTexture(image_->TextureId(), doc_.base.w, doc_.base.h, dui::Vec2{ 0.f, 0.f });
-    // 标记变化 → 只重绘形状层
-    doc_.onChanged = [this] { if (shapeLayer_) shapeLayer_->InvalidatePaint(); };
+    // 标记变化 → 刷新马赛克下垫图 + 重绘形状层
+    doc_.onChanged = [this] { RefreshShapes(); };
     image_->OnPointerDown(this, &PinnedWindow::OnImageDown);
     image_->OnPointerMove(this, &PinnedWindow::OnImageMove);
     image_->OnPointerUp(this, &PinnedWindow::OnImageUp);
@@ -127,6 +141,7 @@ void PinnedWindow::OnCreate() {
     grip_->OnPointerUp(this, &PinnedWindow::OnGripUp);
 
     RepositionChrome();
+    RefreshShapes();   // 钉图可能已带马赛克形状（主窗口钉过来的文档）
 }
 
 // 底图在客户区里的实际显示矩形（DIP）：与 dui::Image 的 object-fit: contain
@@ -212,8 +227,41 @@ void PinnedWindow::RepositionChrome() {
 
 void PinnedWindow::OnStateChanged() { RepositionChrome(); }
 
-// 撤销 / 重做等：只改形状 → 只重绘形状层
-void PinnedWindow::ApplyDoc() { if (shapeLayer_) shapeLayer_->InvalidatePaint(); }
+// 撤销 / 重做等：只改形状 → 刷新马赛克下垫图并重绘形状层
+void PinnedWindow::ApplyDoc() { RefreshShapes(); }
+
+void PinnedWindow::RefreshShapes() {
+    if (!shapeLayer_) return;
+    RebuildMosaicUnderlaysIfNeeded();
+    shapeLayer_->InvalidatePaint();
+}
+
+// 马赛克采样计入其下方已绘元素：离屏渲染"底图 + 该马赛克之前的形状"作采样纹理。
+void PinnedWindow::RebuildMosaicUnderlaysIfNeeded() {
+    if (!shapeLayer_) return;
+    const bool ready = image_ && !doc_.base.empty() && image_->TextureId() != 0;
+    if (!ready) {
+        if (mosaicUnderlayKeyValid_) {
+            shapeLayer_->SetMosaicUnderlays(sc::MosaicUnderlaySet{});
+            mosaicUnderlayKeyValid_ = false;
+        }
+        return;
+    }
+    const sc::Shape* draftForUnderlay =
+        (drawing_ && draft_.tool == sc::Tool::Mosaic) ? &draft_ : nullptr;
+    const uint64_t key = sc::MosaicUnderlayHash(
+        doc_.shapes, image_->TextureId(), doc_.base.w, doc_.base.h,
+        image_->TextureId(), doc_.base.w, doc_.base.h, dui::Vec2{ 0.f, 0.f },
+        draftForUnderlay != nullptr);
+    if (mosaicUnderlayKeyValid_ && key == mosaicUnderlayKey_) return;
+    sc::MosaicUnderlaySet under;
+    sc::BuildMosaicUnderlays(*this, image_->TextureId(), doc_.base.w, doc_.base.h,
+                             image_->TextureId(), doc_.base.w, doc_.base.h,
+                             dui::Vec2{ 0.f, 0.f }, doc_.shapes, draftForUnderlay, under);
+    shapeLayer_->SetMosaicUnderlays(std::move(under));
+    mosaicUnderlayKey_ = key;
+    mosaicUnderlayKeyValid_ = true;
+}
 
 void PinnedWindow::ApplyToolStyle(sc::Shape& shape) const {
     if (!subToolbar_) return;
@@ -318,7 +366,7 @@ void PinnedWindow::CopyColor(bool hex, bool rgb, bool cmyk) {
     if (!out.empty()) dui::Clipboard::WriteText(out);
 }
 
-void PinnedWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
+void PinnedWindow::StartTextInput(dui::Vec2 posImg, int existingShape, dui::Vec2 clickDip) {
     CommitTextInput();              // 已有编辑器开着就先落账（正常流程到不了这）
     if (doc_.base.empty()) return;
     editingText_ = true;
@@ -343,6 +391,7 @@ void PinnedWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
     }
     // 按需创建（与 MainWindow 同一套：文本多行 TextArea 失焦/Esc 提交，序号单行
     // TextBox 回车提交），提交逻辑统一在 CommitTextInput。
+    dui::TextBox* box = nullptr;
     if (isNumber) {
         auto* tb = Root()->AddChild<dui::TextBox>(NumberEditorStyle({ p.x, p.y }, fsDip, color));
         tb->SetText(text);
@@ -355,8 +404,11 @@ void PinnedWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
         });
         textEditor_ = tb;
         textReader_ = [tb] { return tb->GetText(); };
+        box = tb;
     } else {
-        auto* ta = Root()->AddChild<dui::TextArea>(TextEditorStyle({ p.x, p.y }, fsDip, color));
+        // 多行编辑框带 Padding(上下3/左右6)：框锚点 = 文字原点 − padding（同 MainWindow）
+        auto* ta = Root()->AddChild<dui::TextArea>(
+            TextEditorStyle({ p.x - 6.f, p.y - 3.f }, fsDip, color));
         ta->SetText(text);
         ta->OnBlur([this] { CommitTextInput(); });
         ta->OnKeyDown([this](dui::KeyEvent& e) {
@@ -366,8 +418,13 @@ void PinnedWindow::StartTextInput(dui::Vec2 posImg, int existingShape) {
         });
         textEditor_ = ta;
         textReader_ = [ta] { return ta->GetText(); };
+        box = ta;
     }
     dui::SetFocus(textEditor_);
+    // 再编辑：光标落在鼠标点击处（点击事件落在图像层上、新建的编辑器收不到）。
+    if (existingShape >= 0 && box != nullptr && clickDip.x >= 0.f && clickDip.y >= 0.f) {
+        box->SetCaretFromPoint(clickDip);
+    }
 }
 
 // 提交：读回文字 → 生成/更新形状 → 失焦 + 销毁编辑器（与 MainWindow::CommitTextInput
@@ -473,6 +530,7 @@ void PinnedWindow::OnImageDown(dui::PointerEvent& e) {
                 draft_.pts.push_back({ ip.x, ip.y });
         }
         if (shapeLayer_) shapeLayer_->SetDraft(&draft_);   // 草稿交给形状层实时预览
+        RefreshShapes();   // 草稿是马赛克 → 生成它的下垫采样纹理
         e.handled = true;
         return;
     }
@@ -499,7 +557,7 @@ void PinnedWindow::OnImageDown(dui::PointerEvent& e) {
         selectedShape_ = idx;
         if (dblClick && (doc_.shapes[idx].tool == sc::Tool::Text ||
                          doc_.shapes[idx].tool == sc::Tool::Number)) {
-            StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx);
+            StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx, e.pos);
             e.handled = true;
             return;
         }

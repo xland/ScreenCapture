@@ -26,6 +26,11 @@ public:
         originPx_ = originPx; pxPerImagePx_ = pxPerImagePx > 0.f ? pxPerImagePx : 1.f;
         InvalidatePaint();
     }
+    // 马赛克下垫采样纹理（底图 + 该马赛克之前的形状）：让下方元素参与块平均色
+    void SetMosaicUnderlays(sc::MosaicUnderlaySet under) {
+        underlays_ = std::move(under);
+        InvalidatePaint();
+    }
 
 protected:
     void OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx, float scale) override;
@@ -39,4 +44,5 @@ private:
     dui::Vec2 srcOriginPx_{};      // 选区左上角在 texId_ 里的像素位置
     dui::Vec2 originPx_{};
     float pxPerImagePx_ = 1.f;
+    sc::MosaicUnderlaySet underlays_;
 };

@@ -69,6 +69,12 @@ bool EditorDoc::ComposeForExport(dui::Window& win, uint32_t baseTexId,
     const uint32_t w = static_cast<uint32_t>(base.w);
     const uint32_t h = static_cast<uint32_t>(base.h);
     if (w == 0 || h == 0) return false;
+    // 马赛克下垫图：底图 + 该马赛克之前的形状（文本 / 矩形 / 椭圆等）合成后
+    // 作为采样纹理，让下方元素参与块平均色 —— 与屏幕同源。
+    sc::MosaicUnderlaySet underlays;
+    sc::BuildMosaicUnderlays(win, baseTexId, base.w, base.h,
+                             srcTexId, srcTexW, srcTexH, srcOriginPx,
+                             shapes, draft, underlays);
     dui::Bitmap bmp;
     const bool ok = win.RenderToBitmap(w, h, [&](dui::graphics::Painter& p) {
         // 底图：整幅贴上（导出恒为选区图像像素 1:1）
@@ -84,6 +90,8 @@ bool EditorDoc::ComposeForExport(dui::Window& win, uint32_t baseTexId,
         ctx.srcTexW = srcTexW;
         ctx.srcTexH = srcTexH;
         ctx.srcOriginPx = srcOriginPx;
+        if (!underlays.samples.empty()) ctx.mosaicSamples = &underlays.samples;
+        ctx.draftMosaicSample = underlays.draftSample;
         sc::EmitShapes(p, shapes, draft, ctx);
     }, bmp);
     if (!ok) return false;
