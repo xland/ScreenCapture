@@ -69,6 +69,17 @@ void PinnedWindow::OnCreate() {
     dui::Panel* root = Root();
     // 透明窗口：根不铺底色，只有钉图区域（蓝边底板 + 图像）与工具栏条有内容。
     root->SetStyle(dui::Style().AppRegion(dui::AppRegion::NoDrag));
+    // 悬停显示滑块（对齐 MainWindow 的悬停编辑）：根走隧道阶段，窗口内任意指针
+    // 移动都按客户区坐标重算悬停的已绘元素（不管命中链落在哪个子元素上）；
+    // 指针整个离开窗口时清掉悬停（拖动中不处理，避免捕获期间误清）。
+    root->OnPointerMove([this](dui::PointerEvent& e) { UpdateHover(e.pos); }, dui::Phase::Tunnel);
+    root->OnPointerLeave([this](dui::PointerEvent&) {
+        if (drawing_ || movingWindow_ || movingShape_ || resizingShape_) return;
+        if (hoverShape_ >= 0) {
+            hoverShape_ = -1;
+            UpdateShapeOverlay();
+        }
+    });
 
     // 钉图蓝边底板（最先添加 → 同 ZIndex 下垫在图像下面），尺寸由 RepositionChrome 定。
     border_ = root->AddChild<dui::Panel>(dui::Style()
@@ -337,6 +348,7 @@ void PinnedWindow::SetTool(sc::Tool tool) {
 
 void PinnedWindow::ClearShapeSelection() {
     selectedShape_ = -1;
+    hoverShape_ = -1;
     movingShape_ = resizingShape_ = false;
     shapeChanged_ = false;
     lastShapeDownIdx_ = -1;
@@ -345,16 +357,37 @@ void PinnedWindow::ClearShapeSelection() {
 
 void PinnedWindow::UpdateShapeOverlay() {
     if (!shapeOverlay_) return;
-    const bool show = tool_ == sc::Tool::None && !editingText_ &&
-                      selectedShape_ >= 0 && selectedShape_ < static_cast<int>(doc_.shapes.size());
-    if (!show) {
+    const int count = static_cast<int>(doc_.shapes.size());
+    // 选中态（无工具）优先；其次是工具激活时的悬停态（对齐 MainWindow：鼠标移入
+    // 已绘元素显示滑块，移出隐藏）。两条路径互斥（工具状态不同）。
+    const bool sel = tool_ == sc::Tool::None && !editingText_ &&
+                     selectedShape_ >= 0 && selectedShape_ < count;
+    const bool hov = !sel && tool_ != sc::Tool::None && tool_ != sc::Tool::Text &&
+                     !editingText_ && !drawing_ &&
+                     hoverShape_ >= 0 && hoverShape_ < count;
+    const int idx = sel ? selectedShape_ : (hov ? hoverShape_ : -1);
+    if (idx < 0) {
         shapeOverlay_->Set(dui::Prop::Visible, false);
         return;
     }
-    shapeOverlay_->selDip = ImageToClientRect(doc_.shapes[selectedShape_].Bounds());
+    shapeOverlay_->selDip = ImageToClientRect(doc_.shapes[idx].Bounds());
     shapeOverlay_->Set(dui::Prop::Visible, true);
     shapeOverlay_->UpdateLabel(Scale());
     shapeOverlay_->InvalidatePaint();
+}
+
+// 工具激活时的悬停判定（对齐 MainWindow::UpdateHover）：鼠标压在已绘元素的
+// 路径（边框 / 笔画）或滑块盒上 → 记住它并显示滑块；移出 → 清掉并隐藏。
+void PinnedWindow::UpdateHover(dui::Vec2 posDip) {
+    int idx = -1;
+    if (tool_ != sc::Tool::None && tool_ != sc::Tool::Text && !editingText_ &&
+        !drawing_ && !movingWindow_ && !movingShape_ && !resizingShape_) {
+        idx = HitShapeHover(posDip);
+    }
+    if (idx == hoverShape_) return;
+    hoverShape_ = idx;
+    UpdateShapeOverlay();
+    UpdateCursor(posDip);
 }
 
 void PinnedWindow::UpdateCursor(dui::Vec2 posDip) {
@@ -362,6 +395,11 @@ void PinnedWindow::UpdateCursor(dui::Vec2 posDip) {
     dui::Cursor c = dui::Cursor::Arrow;
     if (movingShape_) c = dui::Cursor::SizeAll;
     else if (resizingShape_) c = HandleCursor(shapeDragHandle_);
+    else if (tool_ != sc::Tool::None && tool_ != sc::Tool::Text && hoverShape_ >= 0) {
+        // 悬停在已绘元素上：滑块 = 调尺寸（光标按滑块方向变），边缘 = 移动。
+        const int h = shapeOverlay_ ? shapeOverlay_->HitHandle(posDip, 7.f) : -1;
+        c = h >= 0 ? HandleCursor(h) : dui::Cursor::SizeAll;
+    }
     else if (tool_ == sc::Tool::Text) c = dui::Cursor::IBeam;
     else if (tool_ != sc::Tool::None) c = dui::Cursor::Crosshair;
     else if (HitShape(posDip) >= 0) c = dui::Cursor::SizeAll;
@@ -376,6 +414,35 @@ int PinnedWindow::HitShape(dui::Vec2 posDip) const {
     const auto ip = ClientToImage(posDip);
     for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
         if (doc_.shapes[i].HitTest(int(ip.x), int(ip.y), 4)) return i;
+    }
+    return -1;
+}
+
+// 路径带命中（边框 / 笔画带，区别于 HitShape 的包围盒命中）。
+int PinnedWindow::HitShapePath(dui::Vec2 posDip) const {
+    if (doc_.shapes.empty()) return -1;
+    const float s = Scale();
+    const auto ip = ClientToImage(posDip);
+    const int x = int(ip.x), y = int(ip.y);
+    for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
+        if (doc_.shapes[i].HitPath(x, y, s)) return i;
+    }
+    return -1;
+}
+
+// 悬停命中 = 路径带命中 ∪ 滑块盒命中（与 Overlay 画的 6 DIP 方块同位同尺寸）：
+// 椭圆的角部滑块可能落在路径带之外，只判路径带的话一靠近滑块悬停就丢。
+int PinnedWindow::HitShapeHover(dui::Vec2 posDip) const {
+    if (doc_.shapes.empty()) return -1;
+    const float s = Scale();
+    const auto ip = ClientToImage(posDip);
+    const int x = int(ip.x), y = int(ip.y);
+    for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
+        if (doc_.shapes[i].HitPath(x, y, s)) return i;
+        const dui::Rect r = ImageToClientRect(doc_.shapes[i].Bounds());
+        for (const auto& pt : HandlePoints(r)) {
+            if (std::fabs(posDip.x - pt.x) <= 3.f && std::fabs(posDip.y - pt.y) <= 3.f) return i;
+        }
     }
     return -1;
 }
@@ -563,6 +630,49 @@ void PinnedWindow::OnImageDown(dui::PointerEvent& e) {
     image_->SetCapture();
 
     if (tool_ != sc::Tool::None) {
+        // 有工具时压在已绘元素上 = 编辑该元素（对齐 MainWindow：悬停态已在滑块上
+        // 按下 = 调尺寸；压在元素路径上按下 = 移动整个元素），否则才开始画新标记。
+        if (tool_ != sc::Tool::Text) {
+            const int idx0 = (hoverShape_ >= 0 && hoverShape_ < static_cast<int>(doc_.shapes.size()))
+                                 ? hoverShape_ : HitShapePath(e.pos);
+            if (idx0 >= 0) {
+                if (shapeOverlay_ && hoverShape_ == idx0) {
+                    const int hh = shapeOverlay_->HitHandle(e.pos, 7.f);
+                    if (hh >= 0) {
+                        selectedShape_ = idx0;
+                        resizingShape_ = true;
+                        shapeDragHandle_ = hh;
+                        shapeChanged_ = false;
+                        shapeDownLocal = e.pos;
+                        shapeBackup_ = doc_.shapes[idx0];
+                        shapeDownBounds = shapeBackup_.Bounds();
+                        UpdateShapeOverlay();
+                        e.handled = true;
+                        return;
+                    }
+                }
+                const ULONGLONG now = ::GetTickCount64();
+                const bool dblClick = (lastShapeDownIdx_ == idx0 && now - lastShapeDownTick_ < 400);
+                lastShapeDownTick_ = now;
+                lastShapeDownIdx_ = idx0;
+                hoverShape_ = idx0;
+                selectedShape_ = idx0;
+                if (dblClick && (doc_.shapes[idx0].tool == sc::Tool::Text ||
+                                 doc_.shapes[idx0].tool == sc::Tool::Number)) {
+                    StartTextInput({ float(doc_.shapes[idx0].x0), float(doc_.shapes[idx0].y0) }, idx0, e.pos);
+                    e.handled = true;
+                    return;
+                }
+                movingShape_ = true;
+                shapeChanged_ = false;
+                shapeDownLocal = e.pos;
+                shapeBackup_ = doc_.shapes[idx0];
+                shapeDownBounds = shapeBackup_.Bounds();
+                UpdateShapeOverlay();
+                e.handled = true;
+                return;
+            }
+        }
         ClearShapeSelection();
         const auto ip = ClientToImage(e.pos);
         if (tool_ == sc::Tool::Text) { StartTextInput(ip); e.handled = true; return; }
