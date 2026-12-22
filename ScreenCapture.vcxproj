@@ -36,10 +36,10 @@
     <WholeProgramOptimization>true</WholeProgramOptimization>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
-  <!-- 所有产物（含中间文件）统一放 Build\ScreenCapture\<配置> -->
+  <!-- 产物统一放 Build\<配置>，中间文件放 Build\Temp\<配置>（与 DUI 工程的目录布局一致） -->
   <PropertyGroup>
-    <OutDir>$(SolutionDir)Build\ScreenCapture\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)Build\Temp\ScreenCapture\$(Configuration)\</IntDir>
+    <OutDir>$(SolutionDir)Build\$(Configuration)\</OutDir>
+    <IntDir>$(SolutionDir)Build\Temp\$(Configuration)\</IntDir>
   </PropertyGroup>
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
@@ -86,6 +86,7 @@
     <ClInclude Include="Src\Overlay.h" />
     <ClInclude Include="Src\Toolbar.h" />
     <ClInclude Include="Src\Picker.h" />
+    <ClInclude Include="Src\WindowHighlight.h" />
     <ClInclude Include="Src\PinnedWindow.h" />
     <ClInclude Include="Src\MainWindow.h" />
   </ItemGroup>
@@ -102,6 +103,7 @@
     <ClCompile Include="Src\Overlay.cpp" />
     <ClCompile Include="Src\Toolbar.cpp" />
     <ClCompile Include="Src\Picker.cpp" />
+    <ClCompile Include="Src\WindowHighlight.cpp" />
     <ClCompile Include="Src\PinnedWindow.cpp" />
     <ClCompile Include="Src\MainWindow.cpp" />
     <ClCompile Include="Src\main.cpp" />

@@ -2,6 +2,7 @@
 #include "MainWindow.h"
 #include "Picker.h"
 #include "CustomPrograms.h"
+#include "WindowHighlight.h"
 
 namespace {
 // 坐标口径：全屏窗口原点、客户区原点、整屏底图(screen_)原点三者都对齐"虚拟桌面原点"，
@@ -205,19 +206,20 @@ void MainWindow::RebuildMosaicUnderlaysIfNeeded() {
 }
 
 void MainWindow::PreviewSelectionCrop() {
-    if (!mark_ || screen_.empty()) return;
+    if (!mark_ || !overlay_) return;
+    // 拖选区（移动 / 缩放）期间的预览：不再每步重新裁剪底图。大选区（窗口高亮
+    // 单击选中的往往是大窗口甚至近整屏）每个鼠标事件都 Crop 一张整块位图 + 复制
+    // + 重传整张纹理，拖动会明显卡顿。选区内部本来就有底层整屏截图 shot_
+    // （与裁剪图逐像素一致），只需藏起 mark_、遮罩罩住选区外；松开后在
+    // OnCanvasUp 里 RebaseDoc + RefreshBase 换上真正的裁剪图并恢复 mark_。
     const dui::Rect sp = SelPx();
-    sc::Raster crop = sc::Raster::Crop(screen_, int(sp.x), int(sp.y), int(sp.w), int(sp.h));
-    mark_->Set(crop);
-    mark_->Set(dui::Prop::Visible, true);
-    // 拖拽中 mark_ 显示的是**新选区**的预览裁剪图：形状层的 contain 适配要按
-    // 它的尺寸算（否则旧尺寸被居中，形状在拖拽过程中漂移，松手才跳回）。
-    dispBaseW_ = crop.w;
-    dispBaseH_ = crop.h;
+    dispBaseW_ = int(sp.w);
+    dispBaseH_ = int(sp.h);
     // 选区变了 → 马赛克/橡皮擦的纹理原点跟着变（选区在整屏里的位置）。
     if (shapeLayer_ && shot_)
         shapeLayer_->SetSourceTexture(shot_->TextureId(), screen_.w, screen_.h, SelOriginPx());
     LayoutLayers();
+    mark_->Set(dui::Prop::Visible, false);
 }
 
 // 撤销 / 重做：只改形状，底图不变 → 只重绘形状层
@@ -671,12 +673,47 @@ void MainWindow::ExtendFreePath(sc::Shape& sh, bool first, float px, float py) {
     }
 }
 
+void MainWindow::SetPickerCaptureVisible(bool visible) {
+    if (pickerCaptureVisible_ == visible) return;
+    pickerCaptureVisible_ = visible;
+    // 主窗口构造时 excludeFromCapture = true（WDA_EXCLUDEFROMCAPTURE），整窗
+    // 不进任何屏幕捕获；取景窗是窗口内元素，一并被排除。显示取景窗期间放开
+    // 排除，PrintScreen 就能拍到取景窗（此时窗口画面 = 整屏截图 + 取景窗）。
+    SetExcludeFromCapture(!visible);
+}
+
+void MainWindow::RefreshWinRects() {
+    winRects_ = sc::EnumVisibleWindowRects(::GetCurrentProcessId());
+    winRectsTick_ = ::GetTickCount64();
+    winRectsValid_ = true;
+}
+
+void MainWindow::UpdateHoverWindow(dui::Vec2 posDip) {
+    if (!overlay_ || stage_ != Stage::Selecting || selecting_) return;
+    // 窗口矩形缓存 500ms 刷新一次：桌面窗口随时会开合，悬停时不能永远吃旧缓存；
+    // 但也不必每次鼠标移动都 EnumWindows。
+    const ULONGLONG now = ::GetTickCount64();
+    if (!winRectsValid_ || now - winRectsTick_ > 500) RefreshWinRects();
+    const float s = Scale();
+    const float px = virtual_.x + posDip.x * s;
+    const float py = virtual_.y + posDip.y * s;
+    dui::Rect rc{};
+    dui::Rect dip{};
+    if (sc::WindowRectAt(winRects_, px, py, rc)) {
+        dip = dui::Rect{ (rc.x - virtual_.x) / s, (rc.y - virtual_.y) / s, rc.w / s, rc.h / s };
+    }
+    if (dip.x == selDip_.x && dip.y == selDip_.y && dip.w == selDip_.w && dip.h == selDip_.h) return;
+    selDip_ = dip;
+    UpdateSelDip();
+}
+
 void MainWindow::FinishSelection() {
     if (selDip_.w < 0) { selDip_.x += selDip_.w; selDip_.w = -selDip_.w; }
     if (selDip_.h < 0) { selDip_.y += selDip_.h; selDip_.h = -selDip_.h; }
     stage_ = Stage::Marking;
     // 选区动作结束：取景框用不到了，整个销毁（RemoveChild 帧末延迟 delete，
     // 连同放大镜纹理一起释放）。主窗口一生只框选一次，不需要再造。
+    SetPickerCaptureVisible(false);
     if (picker_) {
         canvas_->RemoveChild(picker_);
         picker_ = nullptr;
@@ -766,15 +803,21 @@ void MainWindow::CopyColor(bool hex, bool rgb, bool cmyk) {
         out = std::format(L"cmyk({},{},{},{})", c, m, y, int(std::lround(k * 100)));
     }
     if (!out.empty()) dui::Clipboard::WriteText(out);
+    // 取色完成即退出：与复制图片 / 保存一致，复制颜色后立即关闭（无钉窗则退出进程）。
+    Close();
 }
 
 void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
     if (stage_ == Stage::Selecting) {
-        if (picker_) picker_->Hide();
+        if (picker_) { picker_->Hide(); SetPickerCaptureVisible(false); }
         if (e.button == dui::PointerButton::Right) { Close(); return; }
+        // 按下不立刻清空选区：按落点处命中的窗口高亮矩形作为候选 —— 直接松开
+        // 就是"单击选中该窗口"，按住拖动超过 3 DIP 才切换为自由框选。
+        selDip_ = dui::Rect{};
+        UpdateHoverWindow(e.pos);
         selecting_ = true;
+        dragMoved_ = false;
         anchorDip = e.pos; curDip = e.pos;
-        selDip_ = dui::Rect{ e.pos.x, e.pos.y, 0.f, 0.f };
         UpdateSelDip();
         e.handled = true;
         return;
@@ -955,9 +998,20 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
             picker_->Update(screen_, int(p.x), int(p.y), Scale());
             POINT cur{}; ::GetCursorPos(&cur);
             picker_->Follow(cur.x, cur.y, dui::Screen::VirtualBounds(), Scale());
+            SetPickerCaptureVisible(true);
         }
-        if (!selecting_) return;
+        if (!selecting_) {
+            UpdateHoverWindow(e.pos);   // 悬停：高亮鼠标下的窗口区域（遮罩挖空 + 蓝框）
+            return;
+        }
         curDip = e.pos;
+        if (!dragMoved_) {
+            // 超过 3 DIP 才算拖拽框选；否则视为单击高亮窗口（对齐 ScreenRecorder）。
+            if (std::fabs(curDip.x - anchorDip.x) > 3.f ||
+                std::fabs(curDip.y - anchorDip.y) > 3.f)
+                dragMoved_ = true;
+        }
+        if (!dragMoved_) { e.handled = true; return; }
         selDip_ = dui::Rect{ std::min(anchorDip.x, curDip.x), std::min(anchorDip.y, curDip.y),
                              std::fabs(curDip.x - anchorDip.x), std::fabs(curDip.y - anchorDip.y) };
         UpdateSelDip();
@@ -1153,7 +1207,9 @@ void MainWindow::OnCanvasUp(dui::PointerEvent& e) {
     if (stage_ == Stage::Selecting) {
         if (!selecting_) return;
         selecting_ = false;
-        UpdateSelDip();
+        // 没拖动 = 单击确认：selDip_ 保持为按下时命中的高亮窗口矩形（悬停时也已
+        // 同步更新）；拖动过则 selDip_ 已是拖拽出的框选矩形。
+        if (dragMoved_) UpdateSelDip();
         if (selDip_.w >= 4.f && selDip_.h >= 4.f) FinishSelection();
         e.handled = true;
         return;
@@ -1197,6 +1253,29 @@ void MainWindow::OnCanvasUp(dui::PointerEvent& e) {
 }
 
 bool MainWindow::OnKey(dui::KeyEvent& e) {
+    // 取景框出现时：方向键每次把鼠标移动 1 个物理像素，取景内容与坐标即时刷新。
+    if (picker_ && picker_->IsShown() && !e.ctrl && !e.alt) {
+        int dx = 0, dy = 0;
+        switch (e.key) {
+        case VK_LEFT:  dx = -1; break;
+        case VK_RIGHT: dx =  1; break;
+        case VK_UP:    dy = -1; break;
+        case VK_DOWN:  dy =  1; break;
+        default: break;
+        }
+        if (dx != 0 || dy != 0) {
+            POINT cur{}; ::GetCursorPos(&cur);
+            const int nx = cur.x + dx, ny = cur.y + dy;
+            ::SetCursorPos(nx, ny);
+            const auto b = BoundsPx();
+            picker_->Update(screen_, int(std::lround(nx - b.x)), int(std::lround(ny - b.y)), Scale());
+            picker_->Follow(nx, ny, dui::Screen::VirtualBounds(), Scale());
+            // 鼠标被程序移动了：悬停高亮也按新位置重算（不会再来 PointerMove）。
+            if (!selecting_)
+                UpdateHoverWindow(dui::Vec2{ (nx - virtual_.x) / Scale(), (ny - virtual_.y) / Scale() });
+            return true;
+        }
+    }
     if (!e.ctrl) {
         if (e.key == VK_ESCAPE) { Close(); return true; }
         if ((e.key == VK_DELETE || e.key == VK_BACK) && selectedShape_ >= 0) {

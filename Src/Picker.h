@@ -19,7 +19,8 @@ public:
     // 靠近虚拟桌面边缘时翻到另一侧（偏移 10×dpi + 1×dpi）。
     void Follow(int cursorScreenX, int cursorScreenY, const dui::Rect& desktopPx, float scale);
 
-    void Hide() { Set(dui::Prop::Visible, false); }
+    void Hide() { Set(dui::Prop::Visible, false); shown_ = false; }
+    bool IsShown() const noexcept { return shown_; }
 
 private:
     void Relayout(float scale);
@@ -29,9 +30,11 @@ private:
     BitmapImage* lens_ = nullptr;
     dui::Text* texts_[4] = {};
     float laidScale_ = 0.f;          // Relayout 只在缩放真正变化时重排
+    bool shown_ = false;
     static constexpr int kSrcW = 50, kSrcH = 30, kZoom = 5;
     static constexpr float kCrossHalf = 4.f;  // 十字半宽，DIP（原项目 4×dpi 物理）
-    static constexpr float kPad = 7.f, kFont = 10.f, kTextExtra = 76.f;
+    static constexpr float kPad = 7.f, kFont = 10.f, kTextExtra = 84.f;
+    static constexpr float kGap = 9.f;   // 文本行间距（相邻两行顶部差值 = kFont + kGap）
     static constexpr float kLensPxW = static_cast<float>(kSrcW * kZoom);
     static constexpr float kLensPxH = static_cast<float>(kSrcH * kZoom);
 };

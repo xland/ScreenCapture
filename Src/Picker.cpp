@@ -2,7 +2,7 @@
 #include "Picker.h"
 
 namespace {
-constexpr dui::Color kBg = 0x8F000000;      // 黑 56%，整块取景框统一底色（含文本区）
+constexpr dui::Color kBg = 0xC0000000;      // 黑 75%，整块取景框统一底色（含文本区）
 constexpr dui::Color kBorder = 0xFF1677FF;  // 蓝框（与选区蓝一致）
 constexpr dui::Color kWhite = 0xFFFFFFFF;
 }
@@ -25,7 +25,7 @@ Picker::Picker() {
 }
 
 dui::Vec2 Picker::DipSize(float scale) {
-    // 放大图恒为 250×150 物理像素；四行文本区高 76 物理像素（同原项目）。
+    // 放大图恒为 250×150 物理像素；四行文本区高 84 物理像素（含行间距）。
     return { kLensPxW / scale, kLensPxH / scale + kTextExtra };
 }
 
@@ -56,8 +56,9 @@ void Picker::Relayout(float scale) {
             .Width(lensW).Height(lensH).ZIndex(1));
     }
     for (int i = 0; i < 4; ++i) {
-        // 原项目逐行画：y = pixImgH + padding*(i+1) + fontSize*i。
-        const float y = lensH + kPad * (i + 1) + kFont * i;
+        // 原项目逐行画：y = pixImgH + padding*(i+1) + fontSize*i；行距放大到
+        // fontSize + kGap，文本区间隙更松，下半部分整体高度相应加高。
+        const float y = lensH + kPad + static_cast<float>(i) * (kFont + kGap);
         texts_[i]->SetStyle(dui::Style()
             .Position(dui::Position::Absolute).Left(kPad).Top(y)
             .Width(lensW - kPad * 2.f).Height(kFont * 1.2f)
@@ -147,5 +148,6 @@ void Picker::Follow(int cx, int cy, const dui::Rect& desktopPx, float scale) {
         .Position(dui::Position::Absolute).Left(x / scale).Top(y / scale)
         .Width(sz.x).Height(sz.y).ZIndex(4));
     Set(dui::Prop::Visible, true);
+    shown_ = true;
     InvalidatePaint();
 }

@@ -6,7 +6,6 @@ namespace {
 constexpr wchar_t kGlyphPin = L'\uE6A2';    // 原项目 ToolLong 的钉图字形
 constexpr wchar_t kGlyphClose = L'\uE62D';  // 原项目 ToolMain 的关闭字形
 constexpr float kIcon = 13.f;
-constexpr dui::Color kInk = 0xFF333333;
 constexpr dui::Color kBlue = 0xFF1677FF;
 
 const wchar_t* IconFamily() {
@@ -14,14 +13,15 @@ const wchar_t* IconFamily() {
     return family != nullptr ? family : L"icon";
 }
 
-dui::Style ChromeStyle(float right, float top, float w, float h) {
+// 钉图右上角的置顶 / 关闭按钮：黑色半透明底（悬停加深）、白色图标、无边框、
+// 彼此紧贴无间隙、直角紧贴钉图图像右上角。
+dui::Style ChromeStyle(float left, float top, float w, float h) {
     return dui::Style()
-        .Position(dui::Position::Absolute).Right(right).Top(top)
-        .Width(w).Height(h).FlexShrink(0.f)
-        .Background(0xFFFFFFFF).BorderWidth(1.f).BorderColor(0xFFA8A8A8)
-        .CornerRadius(2.f).AppRegion(dui::AppRegion::NoDrag)
+        .Position(dui::Position::Absolute).Left(left).Top(top)
+        .Width(w).Height(h).FlexShrink(0.f).ZIndex(5)
+        .Background(0x73000000).CornerRadius(0.f).AppRegion(dui::AppRegion::NoDrag)
         .JustifyContent(dui::Justify::Center).AlignItems(dui::Align::Center)
-        .When(dui::State::Hover, dui::Style().Background(0xFFF2F2F2));
+        .When(dui::State::Hover, dui::Style().Background(0xB3000000));
 }
 
 dui::Cursor HandleCursor(int i) {
@@ -40,6 +40,7 @@ PinnedWindow::PinnedWindow(const dui::Rect& boundsPx, EditorDoc&& doc)
           .title = L"钉图",
           .width = 640.f, .height = 480.f,
           .frameless = true,
+          .transparent = true,   // 窗口 = 钉图 + 下方工具栏条：其余区域透明露出桌面
           .center = false,
           .resizable = false,
           .doubleClickMaximize = false,
@@ -49,8 +50,6 @@ PinnedWindow::PinnedWindow(const dui::Rect& boundsPx, EditorDoc&& doc)
           .corner = dui::WindowCorner::NoRound,   // 本工具所有窗口都不带圆角
       }),
       doc_(std::move(doc)), boundsPx_(boundsPx) {
-    if (!doc_.base.empty())
-        aspect_ = float(doc_.base.w) / float(doc_.base.h);
 }
 
 void PinnedWindow::OnCreate() {
@@ -61,29 +60,31 @@ void PinnedWindow::OnCreate() {
             OutputDebugStringW((L"[ScreenCapture] custom programs failed: " + err + L"\n").c_str());
         }
     }
-    // 就位：boundsPx_ = 底图在屏幕上的目标矩形（物理像素，即选区原位）。
-    // 蓝边加在目标矩形外侧，使窗口内的图像内容恰好盖住原选区；边框宽
-    // kBorder DIP → 按目标位置所在显示器的 DPI 换算成物理像素。
-    const float targetScale = dui::Screen::FromPoint(boundsPx_.x, boundsPx_.y).dpi / 96.f;
-    const float bp = kBorder * targetScale;
-    SetBoundsPx(dui::Rect{ boundsPx_.x - bp, boundsPx_.y - bp,
-                           boundsPx_.w + bp * 2.f, boundsPx_.h + bp * 2.f });
-    dui::Panel* root = Root();
-    root->SetStyle(dui::Style().Background(kBlue).AppRegion(dui::AppRegion::NoDrag));
+    // 就位：boundsPx_ = 钉图在屏幕上的目标矩形（物理像素，即选区原位）。
+    // 窗口比钉图略高：上方画钉图（蓝边加在目标矩形外侧，使图像内容恰好盖住原
+    // 选区），下方画工具栏条；窗口尺寸由 RepositionChrome 按钉图矩形 + 工具栏
+    // 实际尺寸算出（见 DesiredBounds），同一钉图位置下窗口只会向下变高。
+    imagePx_ = boundsPx_;
 
-    const dui::Vec2 cs = ClientSizeDip();
-    const float iw = std::max(1.f, cs.x - kBorder * 2.f);
-    const float ih = std::max(1.f, cs.y - kBorder * 2.f);
+    dui::Panel* root = Root();
+    // 透明窗口：根不铺底色，只有钉图区域（蓝边底板 + 图像）与工具栏条有内容。
+    root->SetStyle(dui::Style().AppRegion(dui::AppRegion::NoDrag));
+
+    // 钉图蓝边底板（最先添加 → 同 ZIndex 下垫在图像下面），尺寸由 RepositionChrome 定。
+    border_ = root->AddChild<dui::Panel>(dui::Style()
+        .Position(dui::Position::Absolute).Left(0.f).Top(0.f)
+        .Width(1.f).Height(1.f).ZIndex(0).Background(kBlue)
+        .AppRegion(dui::AppRegion::NoDrag));
 
     image_ = root->AddChild<BitmapImage>(dui::Style()
         .Position(dui::Position::Absolute).Left(kBorder).Top(kBorder)
-        .Width(iw).Height(ih).ZIndex(0).AppRegion(dui::AppRegion::NoDrag));
+        .Width(1.f).Height(1.f).ZIndex(0).AppRegion(dui::AppRegion::NoDrag));
     image_->Set(doc_.base);       // 只显示原图；标记由形状层画
     // 形状层：与图像完全重合（ZIndex 1，在图像之上、把手层之下）。
     // 矩形只作定位基准，不裁剪：选区外也允许有标记。
     shapeLayer_ = root->AddChild<ShapeLayer>(dui::Style()
         .Position(dui::Position::Absolute).Left(kBorder).Top(kBorder)
-        .Width(iw).Height(ih).ZIndex(1));
+        .Width(1.f).Height(1.f).ZIndex(1));
     shapeLayer_->SetDoc(&doc_);
     shapeLayer_->SetSourceTexture(image_->TextureId(), doc_.base.w, doc_.base.h, dui::Vec2{ 0.f, 0.f });
     // 标记变化 → 刷新马赛克下垫图 + 重绘形状层
@@ -91,18 +92,29 @@ void PinnedWindow::OnCreate() {
     image_->OnPointerDown(this, &PinnedWindow::OnImageDown);
     image_->OnPointerMove(this, &PinnedWindow::OnImageMove);
     image_->OnPointerUp(this, &PinnedWindow::OnImageUp);
+    // 指针命中测试返回的是图像之上 ZIndex 更高的层（形状层 / 把手层，二者与
+    // 图像完全重合），事件从命中层冒泡到 root，到不了兄弟节点 image_ —— 所以
+    // 同一条处理链也要绑在这两层上，否则钉图区域收不到按下/拖动（既画不了
+    // 标记，空白处也拖不动窗口）。
+    shapeLayer_->OnPointerDown(this, &PinnedWindow::OnImageDown);
+    shapeLayer_->OnPointerMove(this, &PinnedWindow::OnImageMove);
+    shapeLayer_->OnPointerUp(this, &PinnedWindow::OnImageUp);
     image_->OnKeyDown([this](dui::KeyEvent& e) { OnKey(e); }, dui::Phase::Tunnel);
     image_->SetFocusable(true);
     dui::SetFocus(image_);
 
     shapeOverlay_ = root->AddChild<Overlay>(dui::Style()
         .Position(dui::Position::Absolute).Left(kBorder).Top(kBorder)
-        .Width(iw).Height(ih).ZIndex(2).Visible(false));
+        .Width(1.f).Height(1.f).ZIndex(2).Visible(false));
     shapeOverlay_->drawMask = false;
     shapeOverlay_->showLabel = false;
     shapeOverlay_->showHandles = true;
+    shapeOverlay_->OnPointerDown(this, &PinnedWindow::OnImageDown);
+    shapeOverlay_->OnPointerMove(this, &PinnedWindow::OnImageMove);
+    shapeOverlay_->OnPointerUp(this, &PinnedWindow::OnImageUp);
 
-    // 与原项目钉窗一致：工具条默认可见，位置随窗口移动/缩放重排。
+    // 工具栏条：不覆盖在钉图上，而是排在钉图下方、左对齐（位置与窗口高度由
+    // RepositionChrome 统一计算）；子工具栏（工具选项）排在主工具栏下方。
     toolbar_ = root->AddChild<MainToolbar>();
     toolbar_->SetPinVisible(false);
     toolbar_->SetShown(true);
@@ -116,29 +128,22 @@ void PinnedWindow::OnCreate() {
 
     // 文本/序号编辑器不常驻：StartTextInput 按需创建，CommitTextInput 收口销毁。
 
-    // 右上角：置顶切换 + 关闭（图标随置顶状态变色）。
-    pinBtn_ = root->AddChild<dui::Panel>(ChromeStyle(38.f, 6.f, 28.f, 24.f));
+    // 右上角（钉图右上角）：置顶切换 + 关闭（图标随置顶状态变色）。
+    pinBtn_ = root->AddChild<dui::Panel>(ChromeStyle(0.f, 0.f, 28.f, 24.f));
     pinIcon_ = pinBtn_->AddChild<dui::Icon>(dui::Style()
-        .Width(kIcon).Height(kIcon).FontSize(kIcon).Color(kBlue));
+        .Width(kIcon).Height(kIcon).FontSize(kIcon).Color(0xFFFFFFFF));
     pinIcon_->SetGlyph(kGlyphPin, IconFamily());
     pinBtn_->OnClick([this](dui::PointerEvent&) {
         topmost_ = !topmost_;
         SetTopmost(topmost_);
-        pinIcon_->Set(dui::Prop::Color, topmost_ ? kBlue : 0xFF888888);
+        pinIcon_->Set(dui::Prop::Color, topmost_ ? 0xFFFFFFFF : 0x80FFFFFF);
     });
 
-    closeBtn_ = root->AddChild<dui::Panel>(ChromeStyle(6.f, 6.f, 28.f, 24.f));
+    closeBtn_ = root->AddChild<dui::Panel>(ChromeStyle(0.f, 0.f, 28.f, 24.f));
     auto* closeIcon = closeBtn_->AddChild<dui::Icon>(dui::Style()
-        .Width(kIcon).Height(kIcon).FontSize(kIcon).Color(kInk));
+        .Width(kIcon).Height(kIcon).FontSize(kIcon).Color(0xFFFFFFFF));
     closeIcon->SetGlyph(kGlyphClose, IconFamily());
     closeBtn_->OnClick([this](dui::PointerEvent&) { Close(); });
-
-    grip_ = root->AddChild<dui::Panel>(dui::Style()
-        .Width(14.f).Height(14.f).Background(0xAA9AA0A6).CornerRadius(2.f)
-        .AppRegion(dui::AppRegion::NoDrag));
-    grip_->OnPointerDown(this, &PinnedWindow::OnGripDown);
-    grip_->OnPointerMove(this, &PinnedWindow::OnGripMove);
-    grip_->OnPointerUp(this, &PinnedWindow::OnGripUp);
 
     RepositionChrome();
     RefreshShapes();   // 钉图可能已带马赛克形状（主窗口钉过来的文档）
@@ -147,11 +152,12 @@ void PinnedWindow::OnCreate() {
 // 底图在客户区里的实际显示矩形（DIP）：与 dui::Image 的 object-fit: contain
 // 同一算法（见 ShapeRenderer.cpp::FitBaseImage），保证标记与底图严丝合缝。
 dui::Rect PinnedWindow::ImageRectDip() const {
-    const dui::Vec2 cs = ClientSizeDip();
-    const float iw = std::max(1.f, cs.x - kBorder * 2.f);
-    const float ih = std::max(1.f, cs.y - kBorder * 2.f);
-    const dui::Rect content{ kBorder, kBorder, iw, ih };
-    return sc::FitBaseImage(content, doc_.base.w, doc_.base.h, Scale()).dstDip;
+    const float s = Scale();
+    // 蓝边按整物理像素取整（见 RepositionChrome），图像位置与此同口径。
+    const float bDip = std::round(kBorder * s) / s;
+    const dui::Rect content{ bDip, bDip,
+                             std::max(1.f, imagePx_.w / s), std::max(1.f, imagePx_.h / s) };
+    return sc::FitBaseImage(content, doc_.base.w, doc_.base.h, s).dstDip;
 }
 
 dui::Vec2 PinnedWindow::ClientToImage(dui::Vec2 pDip) const {
@@ -172,12 +178,59 @@ dui::Rect PinnedWindow::ImageToClientRect(const dui::Rect& img) const {
              img.h / doc_.base.h * r.h };
 }
 
+dui::Rect PinnedWindow::DesiredBounds(const dui::Vec2& msz, bool showSub,
+                                      const dui::Vec2& ssz) const {
+    const float s = Scale();
+    // 蓝边厚度取整物理像素：kBorder DIP 在非整数 DPI（如 125% = 1.25px）下若保留
+    // 小数，左右/上下两侧的取整结果会一边 1px 一边 2px（粗细不一）。量化到整像素
+    // 后窗口原点与宽高都是整数，四边严格等厚（与工具栏 1 DIP 蓝框同口径）。
+    const float bp = std::round(kBorder * s);
+    const float barW = std::max(msz.x, showSub ? ssz.x : 0.f);
+    const float groupH = msz.y + (showSub ? kBarInnerGap + ssz.y : 0.f);
+    const float footerH = (kBarGap + groupH + kBarPad) * s;
+    const float w = std::max(imagePx_.w + bp * 2.f, (barW + kBarPad) * s);
+    const float h = imagePx_.h + bp * 2.f + footerH;
+    return dui::Rect{ imagePx_.x - bp, imagePx_.y - bp, w, h };
+}
+
 void PinnedWindow::RepositionChrome() {
+    if (repositioning_) return;
+    repositioning_ = true;
+    float s = Scale();
+    const auto msz = toolbar_ ? toolbar_->MeasuredSize(s) : dui::Vec2{ 0.f, 0.f };
+    const bool showSub = subToolbar_ && tool_ != sc::Tool::None;
+    const auto ssz = showSub ? subToolbar_->MeasuredSize(s) : dui::Vec2{ 0.f, 0.f };
+
+    // 1) 窗口尺寸：钉图（含蓝边）+ 下方工具栏条。子工具栏出现/消失时窗口向下
+    //    加高/缩回，钉图左上角位置不动。
+    const dui::Rect want = DesiredBounds(msz, showSub, ssz);
+    const dui::Rect cur = BoundsPx();
+    if (std::lround(want.x) != std::lround(cur.x) || std::lround(want.y) != std::lround(cur.y) ||
+        std::lround(want.w) != std::lround(cur.w) || std::lround(want.h) != std::lround(cur.h)) {
+        SetBoundsPx(want);   // 同步回调 OnStateChanged → RepositionChrome 被重入闸挡住
+        const float s2 = Scale();
+        if (s2 != s) {       // 窗口移到别的 DPI 显示器上了：用新缩放重算一遍
+            repositioning_ = false;
+            RepositionChrome();
+            return;
+        }
+    }
+    s = Scale();
+
     const dui::Vec2 cs = ClientSizeDip();
-    const float iw = std::max(1.f, cs.x - kBorder * 2.f);
-    const float ih = std::max(1.f, cs.y - kBorder * 2.f);
+    // 蓝边物理像素厚度（整像素）与其 DIP 值：图像左上角 / 按钮 / 工具栏都以它定位。
+    const float bp = std::round(kBorder * s);
+    const float bDip = bp / s;
+    const float iw = std::max(1.f, imagePx_.w / s);
+    const float ih = std::max(1.f, imagePx_.h / s);
+
+    // 2) 钉图：蓝边底板 + 图像（左上角在蓝边内缩 bDip 处）。
+    if (border_) border_->SetStyle(dui::Style()
+        .Position(dui::Position::Absolute).Left(0.f).Top(0.f)
+        .Width(iw + bDip * 2.f).Height(ih + bDip * 2.f).ZIndex(0)
+        .Background(kBlue).AppRegion(dui::AppRegion::NoDrag));
     if (image_) image_->SetStyle(dui::Style()
-        .Position(dui::Position::Absolute).Left(kBorder).Top(kBorder)
+        .Position(dui::Position::Absolute).Left(bDip).Top(bDip)
         .Width(iw).Height(ih).ZIndex(0).AppRegion(dui::AppRegion::NoDrag));
     if (shapeLayer_) {
         // 形状层与底图的**实际显示矩形**重合，但不裁剪：选区外也可绘制。
@@ -187,7 +240,6 @@ void PinnedWindow::RepositionChrome() {
             .Width(dst.w).Height(dst.h).ZIndex(1));
         // 图像左上角（客户区物理像素）与显示缩放：钉窗里图像按窗口大小缩放显示，
         // 故 1 图像像素 = (显示宽物理像素) / 图像宽。
-        const float s = Scale();
         const float per = (doc_.base.w > 0) ? (dst.w * s / float(doc_.base.w)) : 1.f;
         shapeLayer_->SetMapping(dui::Vec2{ dst.x * s, dst.y * s }, per);
     }
@@ -198,31 +250,28 @@ void PinnedWindow::RepositionChrome() {
             .Width(dst.w).Height(dst.h).ZIndex(2));
         UpdateShapeOverlay();  // SetStyle 会重置 Visible
     }
-    if (closeBtn_) closeBtn_->SetStyle(ChromeStyle(6.f, 6.f, 28.f, 24.f));
-    if (pinBtn_) pinBtn_->SetStyle(ChromeStyle(38.f, 6.f, 28.f, 24.f));
-    if (grip_) grip_->SetStyle(dui::Style()
-        .Position(dui::Position::Absolute).Right(3.f).Bottom(3.f)
-        .Width(14.f).Height(14.f).Background(0xAA9AA0A6).CornerRadius(2.f)
-        .AppRegion(dui::AppRegion::NoDrag));
+    // 3) 右上角置顶/关闭按钮：贴在图像内侧的右上角（不压住蓝边，与图像上边/右边
+    //    无间隙、彼此紧贴，浅半透明底、悬停加深）。
+    const float btnTop = bDip;
+    const float closeLeft = std::max(bDip, bDip + iw - 28.f);
+    const float pinLeft = std::max(bDip, closeLeft - 28.f);
+    if (closeBtn_) closeBtn_->SetStyle(ChromeStyle(closeLeft, btnTop, 28.f, 24.f));
+    if (pinBtn_) pinBtn_->SetStyle(ChromeStyle(pinLeft, btnTop, 28.f, 24.f));
 
+    // 4) 工具栏条：排在钉图下方、左对齐（不覆盖钉图）。
     if (toolbar_) {
-        const float s = Scale();
-        const auto msz = toolbar_->MeasuredSize(s);
-        const bool showSub = subToolbar_ && tool_ != sc::Tool::None;
-        const auto ssz = showSub ? subToolbar_->MeasuredSize(s) : dui::Vec2{ 0.f, 0.f };
-        const float gap = 2.f, outside = 6.f;
-        const float groupH = msz.y + (showSub ? gap + ssz.y : 0.f);
-        const float x = std::max(0.f, cs.x - msz.x - outside);
-        const float y = std::max(0.f, cs.y - groupH - outside);
-        toolbar_->SetPlace(x, y);
+        const float barX = 0.f;
+        const float barY = bDip + ih + bDip + kBarGap;
+        toolbar_->SetPlace(barX, barY);
         if (showSub) {
-            float subX = x;
+            float subX = barX;
             if (tool_ == sc::Tool::Mosaic || tool_ == sc::Tool::Eraser)
-                subX = x + toolbar_->ToolCenterOffsetDip(tool_, s) - ssz.x / 2.f;
+                subX = barX + toolbar_->ToolCenterOffsetDip(tool_, s) - ssz.x / 2.f;
             subX = std::clamp(subX, 0.f, std::max(0.f, cs.x - ssz.x));
-            subToolbar_->SetAnchor(subX, y + msz.y + gap);
+            subToolbar_->SetAnchor(subX, barY + msz.y + kBarInnerGap);
         }
     }
+    repositioning_ = false;
 }
 
 void PinnedWindow::OnStateChanged() { RepositionChrome(); }
@@ -316,7 +365,10 @@ void PinnedWindow::UpdateCursor(dui::Vec2 posDip) {
     else if (tool_ == sc::Tool::Text) c = dui::Cursor::IBeam;
     else if (tool_ != sc::Tool::None) c = dui::Cursor::Crosshair;
     else if (HitShape(posDip) >= 0) c = dui::Cursor::SizeAll;
+    // 指针命中图层是形状层 / 把手层（盖在图像上），光标要设在它们身上才生效。
     image_->Set(dui::Prop::Cursor, c);
+    if (shapeLayer_) shapeLayer_->Set(dui::Prop::Cursor, c);
+    if (shapeOverlay_) shapeOverlay_->Set(dui::Prop::Cursor, c);
 }
 
 int PinnedWindow::HitShape(dui::Vec2 posDip) const {
@@ -364,6 +416,8 @@ void PinnedWindow::CopyColor(bool hex, bool rgb, bool cmyk) {
         out = std::format(L"cmyk({},{},{},{})", c, m, y, int(std::lround(k * 100)));
     }
     if (!out.empty()) dui::Clipboard::WriteText(out);
+    // 取色完成即退出：与复制图片 / 保存一致，复制颜色后关闭本窗口（最后一个窗口则退出进程）。
+    Close();
 }
 
 void PinnedWindow::StartTextInput(dui::Vec2 posImg, int existingShape, dui::Vec2 clickDip) {
@@ -573,18 +627,22 @@ void PinnedWindow::OnImageDown(dui::PointerEvent& e) {
     ClearShapeSelection();
     // 空白处左键拖动整个钉窗（原项目 WinPin 的行为）。
     movingWindow_ = true;
-    winDownLocal = e.pos;
-    winDownBounds = BoundsPx();
+    ::GetCursorPos(&winDownCursor);
+    winDownImage_ = imagePx_;
     e.handled = true;
 }
 
 void PinnedWindow::OnImageMove(dui::PointerEvent& e) {
     UpdateCursor(e.pos);
     if (movingWindow_) {
-        const float s = Scale();
-        SetBoundsPx({ winDownBounds.x + (e.pos.x - winDownLocal.x) * s,
-                      winDownBounds.y + (e.pos.y - winDownLocal.y) * s,
-                      winDownBounds.w, winDownBounds.h });
+        // 用屏幕坐标（物理像素）算位移：窗口在拖动中不断移动，客户区坐标 e.pos
+        // 会随之反向变化，拿它算位移会让窗口来回振荡（抖动）。屏幕坐标与窗口
+        // 位置无关，位移 = 当前光标 - 按下时光标，始终相对快照计算。
+        POINT cur{};
+        ::GetCursorPos(&cur);
+        imagePx_.x = winDownImage_.x + float(cur.x - winDownCursor.x);
+        imagePx_.y = winDownImage_.y + float(cur.y - winDownCursor.y);
+        RepositionChrome();
         e.handled = true;
         return;
     }
@@ -716,33 +774,6 @@ bool PinnedWindow::OnKey(dui::KeyEvent& e) {
     case 'C': DoCopy(); return true;
     }
     return false;
-}
-
-void PinnedWindow::OnGripDown(dui::PointerEvent& e) {
-    resizing_ = true;
-    downLocal = e.pos;
-    downBounds = BoundsPx();
-    grip_->SetCapture();
-    e.handled = true;
-}
-
-void PinnedWindow::OnGripMove(dui::PointerEvent& e) {
-    if (!resizing_) return;
-    const float s = Scale();
-    const float dxPx = (e.pos.x - downLocal.x) * s;
-    const float dyPx = (e.pos.y - downLocal.y) * s;
-    const float dw = std::max(dxPx, dyPx * aspect_);
-    int nw = std::max(minW_, static_cast<int>(downBounds.w + dw));
-    int nh = static_cast<int>(std::lround(nw / aspect_));
-    if (nh < minH_) { nh = minH_; nw = static_cast<int>(std::lround(nh * aspect_)); }
-    SetBoundsPx(dui::Rect{ downBounds.x, downBounds.y, float(nw), float(nh) });
-    e.handled = true;
-}
-
-void PinnedWindow::OnGripUp(dui::PointerEvent& e) {
-    resizing_ = false;
-    if (grip_->HasCapture()) grip_->ReleaseCapture();
-    e.handled = true;
 }
 
 bool PinnedWindow::OnClosing() {

@@ -80,6 +80,15 @@ private:
     bool selecting_ = false;
     dui::Vec2 anchorDip{}, curDip{};
     dui::Rect selDip_{};
+    // 框选阶段的高亮窗口矩形缓存（屏幕物理像素，Z 序自上而下）：悬停命中哪个窗口
+    // 就把它高亮成选区，单击确认该窗口；按住拖动超过 3 DIP 才切换为自由框选。
+    std::vector<dui::Rect> winRects_;
+    ULONGLONG winRectsTick_ = 0;
+    bool winRectsValid_ = false;
+    bool dragMoved_ = false;   // 本次按下是否已越过 3 DIP 阈值进入自由框选
+    void RefreshWinRects();
+    // 按客户区 DIP 位置评估悬停窗口：命中则 selDip_ = 该窗口矩形（DIP），否则清空。
+    void UpdateHoverWindow(dui::Vec2 posDip);
 
     bool movingSel_ = false;
     bool resizingSel_ = false;
@@ -167,6 +176,10 @@ private:
 
     void CopyColor(bool hex, bool rgb, bool cmyk);
     dui::Vec2 CursorImagePt() const;
+    // 取景窗显示/隐藏时切换主窗口的"防截屏"亲和性：显示期间允许屏幕捕获
+    // （PrintScreen 等能拍到取景窗），隐藏或结束框选后恢复排除。
+    void SetPickerCaptureVisible(bool visible);
+    bool pickerCaptureVisible_ = false;
 
     void OnCanvasDown(dui::PointerEvent&);
     void OnCanvasMove(dui::PointerEvent&);

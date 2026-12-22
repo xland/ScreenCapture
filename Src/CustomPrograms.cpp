@@ -340,19 +340,31 @@ struct StrokeVertex {
 void EmitImage(const EmitContext& e) {
     const PaintCommand& c = e.cmd;
     const PaintState& st = e.state;
-    const float x = (c.p[0] + st.originDipX) * e.scale;
-    const float y = (c.p[1] + st.originDipY) * e.scale;
-    const float w = c.p[2] * e.scale, h = c.p[3] * e.scale;
+    // 与 DUI 内建图像发射同口径：四边对齐到整数物理像素，避免小数像素落点
+    // 被线性重采发糊、边缘向一侧溢出把相邻边框挤窄。
+    const float x0 = std::round((c.p[0] + st.originDipX) * e.scale);
+    const float y0 = std::round((c.p[1] + st.originDipY) * e.scale);
+    const float x1 = std::round((c.p[0] + st.originDipX + c.p[2]) * e.scale);
+    const float y1 = std::round((c.p[1] + st.originDipY + c.p[3]) * e.scale);
+    const float w = x1 - x0, h = y1 - y0;
+    if (w <= 0.f || h <= 0.f) {
+        // 退化 quad（零面积，不产生片元）：不能直接 return，否则 VB 里这段
+        // 4 个顶点仍是未初始化内存，可能被画成乱码。
+        ImageVertex* v = reinterpret_cast<ImageVertex*>(e.out);
+        for (int i = 0; i < 4; ++i) v[i] = ImageVertex{};
+        return;
+    }
     const float hw = w * 0.5f, hh = h * 0.5f;
     const float u0 = c.p[4], v0 = c.p[5], du = c.p[6], dv = c.p[7];
-    const float cxDip = c.p[0] + c.p[2] * 0.5f;
-    const float cyDip = c.p[1] + c.p[3] * 0.5f;
-    const float cax = (c.p[8] - cxDip) * e.scale, cay = (c.p[9] - cyDip) * e.scale;
-    const float cbx = (c.p[10] - cxDip) * e.scale, cby = (c.p[11] - cyDip) * e.scale;
+    const float cxPx = (x0 + x1) * 0.5f, cyPx = (y0 + y1) * 0.5f;
+    const float cax = (c.p[8] + st.originDipX) * e.scale - cxPx;
+    const float cay = (c.p[9] + st.originDipY) * e.scale - cyPx;
+    const float cbx = (c.p[10] + st.originDipX) * e.scale - cxPx;
+    const float cby = (c.p[11] + st.originDipY) * e.scale - cyPx;
     const float mr = c.p[12] * e.scale;
     ImageVertex* v = reinterpret_cast<ImageVertex*>(e.out);
     for (int i = 0; i < 4; ++i) {
-        const Vec2 q = e.X(x + (kSx[i] < 0.f ? 0.f : w), y + (kSy[i] < 0.f ? 0.f : h));
+        const Vec2 q = e.X(x0 + (kSx[i] < 0.f ? 0.f : w), y0 + (kSy[i] < 0.f ? 0.f : h));
         v[i] = ImageVertex{q.x, q.y,
                            kSx[i] < 0.f ? u0 : u0 + du,
                            kSy[i] < 0.f ? v0 : v0 + dv,
