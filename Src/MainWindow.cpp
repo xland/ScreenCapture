@@ -18,16 +18,6 @@ inline dui::Vec2 ScreenToImage(dui::Vec2 scr, const dui::Rect& winBoundsPx) {
     return { scr.x - winBoundsPx.x, scr.y - winBoundsPx.y };
 }
 
-dui::Cursor HandleCursor(int i) {
-    switch (i) {
-    case 0: case 2: return dui::Cursor::SizeWE;
-    case 1: case 3: return dui::Cursor::SizeNS;
-    case 4: case 6: return dui::Cursor::SizeNWSE;
-    case 5: case 7: return dui::Cursor::SizeNESW;
-    default: return dui::Cursor::Arrow;
-    }
-}
-
 // 选区/形状改变后，重裁底图并把已有标记平移到新坐标系，避免标记丢失。
 // 形状坐标锚在**屏幕绝对位置**上：形状坐标 = 选区图像坐标，所以选区原点变了
 // 就要把形状按 (旧原点 - 新原点) 平移，屏幕位置不变（马赛克路径不会跟着选区跑）。
@@ -141,7 +131,7 @@ void MainWindow::OnCreate() {
 
 void MainWindow::GrabScreen() {
     const dui::Rect vb = dui::Screen::VirtualBounds();
-    screen_.Assign(sc::Raster::CaptureScreen(vb));
+    screen_ = sc::Raster::CaptureScreen(vb);
     shot_->Set(screen_);
     RefreshBase();
 }
@@ -323,65 +313,9 @@ void MainWindow::ClearShapeSelection() {
     UpdateShapeOverlay();
 }
 
-bool MainWindow::BoxResizeShape(const sc::Shape& sh) const {
-    return sh.tool == sc::Tool::Rect || sh.tool == sc::Tool::Ellipse;
-}
-
-std::vector<dui::Vec2> MainWindow::ShapeDraggersDip(const sc::Shape& sh, float s) const {
-    std::vector<dui::Vec2> out;
-    const auto pt = [&](float px, float py) {
-        out.push_back({ selDip_.x + px / s, selDip_.y + py / s });
-    };
-    switch (sh.tool) {
-    case sc::Tool::Rect:
-    case sc::Tool::Ellipse: {
-        // 包围盒 8 夹点（四角 + 四边中点，目标项目 ShapeRect/ShapeEllipse 同款）。
-        const auto b = sh.Bounds();
-        const dui::Rect dip{ selDip_.x + b.x / s, selDip_.y + b.y / s, b.w / s, b.h / s };
-        for (const auto& p : HandlePoints(dip)) out.push_back(p);
-        break;
-    }
-    case sc::Tool::Arrow:
-        pt(float(sh.x0), float(sh.y0));   // 起点
-        pt(float(sh.x1), float(sh.y1));   // 终点
-        break;
-    case sc::Tool::Line:
-        // 线条：自由路径 → 夹点是路径首/尾；Shift 直线时同样就是起终点。
-        if (sh.pts.size() >= 2) {
-            pt(sh.pts.front().x, sh.pts.front().y);
-            pt(sh.pts.back().x, sh.pts.back().y);
-        } else {
-            pt(float(sh.x0), float(sh.y0));
-            pt(float(sh.x1), float(sh.y1));
-        }
-        break;
-    case sc::Tool::Mosaic:
-    case sc::Tool::Eraser:
-        if (sh.filled) {                  // 矩形模式：起点/终点两角（目标项目同款）
-            pt(float(sh.x0), float(sh.y0));
-            pt(float(sh.x1), float(sh.y1));
-        } else if (sh.pts.size() >= 2) {  // 涂抹模式：笔画首/尾
-            pt(sh.pts.front().x, sh.pts.front().y);
-            pt(sh.pts.back().x, sh.pts.back().y);
-        }
-        break;
-    case sc::Tool::Number: {
-        // 圆心 / 嘴尖 / 对面中点（目标项目 ShapeNumber 三个 dragger 同款）
-        const float r = float(std::max(8, sh.width));
-        constexpr float kPi = 3.14159265358979323846f;
-        const float rad = sh.angleDeg * kPi / 180.f;
-        pt(float(sh.x0), float(sh.y0));
-        const float tr = r + r / 3.f;
-        pt(float(sh.x0) + tr * std::cos(rad), float(sh.y0) + tr * std::sin(rad));
-        pt(float(sh.x0) - r * std::cos(rad), float(sh.y0) - r * std::sin(rad));
-        break;
-    }
-    case sc::Tool::Text:
-    case sc::Tool::Curve:
-    default:
-        break;                            // 无夹点（目标项目文本/画笔同款）
-    }
-    return out;
+sc::ShapeView MainWindow::ShapeXform() const {
+    const float s = Scale();
+    return sc::ShapeView{ { selDip_.x, selDip_.y }, { 1.f / s, 1.f / s } };
 }
 
 void MainWindow::UpdateShapeOverlay() {
@@ -407,8 +341,8 @@ void MainWindow::UpdateShapeOverlay() {
     // 见 LayoutLayers）——否则把手整体跑向窗口左上角。
     shapeOverlay_->selDip = { selDip_.x + b.x / s, selDip_.y + b.y / s,
                               b.w / s, b.h / s };
-    // 夹点按形状类型生成（文本/画笔为空 = 无夹点，只能整体拖动）。
-    shapeOverlay_->handles = ShapeDraggersDip(doc_.shapes[idx], s);
+    // 夹点按形状类型生成（共用 sc::ShapeDraggersDip：文本/画笔为空 = 无夹点，只能整体拖动）。
+    shapeOverlay_->handles = sc::ShapeDraggersDip(doc_.shapes[idx], ShapeXform());
     shapeOverlay_->showHandles = !shapeOverlay_->handles.empty();
     shapeOverlay_->Set(dui::Prop::Visible, true);
     shapeOverlay_->UpdateLabel(s);   // showLabel=false：隐藏标签
@@ -426,8 +360,8 @@ void MainWindow::UpdateCursor(dui::Vec2 posDip) {
         c = dui::Cursor::SizeAll;
     } else if (resizingShape_) {
         // 包围盒夹点 = 方向箭头；端点/圆心夹点 = 移动光标（拖起来都是挪锚点）。
-        c = BoxResizeShape(shapeBackup_) ? HandleCursor(shapeDragHandle_)
-                                         : dui::Cursor::SizeAll;
+        c = sc::BoxResizeShape(shapeBackup_) ? HandleCursor(shapeDragHandle_)
+                                             : dui::Cursor::SizeAll;
     } else if (resizingSel_) {
         c = HandleCursor(dragHandle_);
     } else if (tool_ != sc::Tool::None && hoverShape_ >= 0) {
@@ -435,7 +369,7 @@ void MainWindow::UpdateCursor(dui::Vec2 posDip) {
         // shapeOverlay_->selDip 由 UpdateHover → UpdateShapeOverlay 同步成悬停元素。
         const int h = shapeOverlay_ ? shapeOverlay_->HitHandle(posDip, 7.f) : -1;
         if (h >= 0 && hoverShape_ < static_cast<int>(doc_.shapes.size()) &&
-            BoxResizeShape(doc_.shapes[hoverShape_])) {
+            sc::BoxResizeShape(doc_.shapes[hoverShape_])) {
             c = HandleCursor(h);
         } else {
             c = dui::Cursor::SizeAll;
@@ -523,9 +457,10 @@ int MainWindow::HitShapeHover(dui::Vec2 posDip) const {
     const auto ip = ClientToImage(posDip, s);
     const auto sp = SelPx();
     const int x = int(ip.x - sp.x), y = int(ip.y - sp.y);
+    const sc::ShapeView view = ShapeXform();
     for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
         if (doc_.shapes[i].HitPath(x, y, s)) return i;
-        for (const auto& pt : ShapeDraggersDip(doc_.shapes[i], s)) {
+        for (const auto& pt : sc::ShapeDraggersDip(doc_.shapes[i], view)) {
             if (std::fabs(posDip.x - pt.x) <= 3.f && std::fabs(posDip.y - pt.y) <= 3.f) return i;
         }
     }
@@ -628,51 +563,6 @@ void MainWindow::CommitShapeEdit() {
     UpdateShapeOverlay();
 }
 
-void MainWindow::AppendExtendTrail(dui::Vec2 p, dui::Vec2 anchor) {
-    // 鼠标事件比像素密：与上一个点（首点则与锚点）距离不足 1 图像像素的抖动
-    // 丢掉，否则路径会堆满重合点（SDF 描边每点都要算一遍距离）。
-    const dui::Vec2& ref = extendTrail_.empty() ? anchor : extendTrail_.back();
-    const float dx = p.x - ref.x, dy = p.y - ref.y;
-    if (dx * dx + dy * dy < 1.f) return;
-    extendTrail_.push_back(p);
-}
-
-void MainWindow::ExtendFreePath(sc::Shape& sh, bool first, float px, float py) {
-    if (sh.pts.size() >= 2) {
-        const bool straight = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (straight) {
-            extendTrail_.clear();     // 切到直线：丢掉已累积的自由延伸
-            if (first) sh.pts.front() = { px, py };
-            else       sh.pts.back()  = { px, py };
-        } else {
-            // 锚点取拖拽开始时的原端点（shapeBackup_），避免把延伸轨迹本身当锚点
-            const dui::Vec2 anchor = first ? shapeBackup_.pts.front()
-                                           : shapeBackup_.pts.back();
-            AppendExtendTrail({ px, py }, anchor);
-            std::vector<dui::Vec2> pts;
-            pts.reserve(shapeBackup_.pts.size() + extendTrail_.size());
-            if (first) {
-                // 首端延伸：轨迹是按时间顺序记的，倒序插到路径最前
-                for (auto it = extendTrail_.rbegin(); it != extendTrail_.rend(); ++it)
-                    pts.push_back(*it);
-            }
-            for (const auto& q : shapeBackup_.pts) pts.push_back(q);
-            if (!first) {
-                for (const auto& q : extendTrail_) pts.push_back(q);
-            }
-            sh.pts = std::move(pts);
-        }
-        // 端点字段同步镜像（夹点 / 命中 / 包围盒都按起终点读）
-        sh.x0 = int(std::lround(sh.pts.front().x));
-        sh.y0 = int(std::lround(sh.pts.front().y));
-        sh.x1 = int(std::lround(sh.pts.back().x));
-        sh.y1 = int(std::lround(sh.pts.back().y));
-    } else {
-        if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
-        else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
-    }
-}
-
 void MainWindow::SetPickerCaptureVisible(bool visible) {
     if (pickerCaptureVisible_ == visible) return;
     pickerCaptureVisible_ = visible;
@@ -728,6 +618,13 @@ void MainWindow::FinishSelection() {
     shapeAnchorPx_ = sp;
     UpdateSelDip();
     RefreshBase();
+    // --cap:custom：框选完成后不显示工具栏，直接按参数保存到剪贴板或文件并退出。
+    const sc::CaptureOptions& cap = sc::GetCaptureOptions();
+    if (cap.mode == sc::CapMode::Custom) {
+        if (cap.clipboard) DoCopy();
+        else DoSave();
+        return;
+    }
     ShowToolbar();
 }
 
@@ -790,7 +687,7 @@ void MainWindow::CopyColor(bool hex, bool rgb, bool cmyk) {
     if (hex) {
         wchar_t buf[16]; swprintf_s(buf, L"%02X%02X%02X", r, g, b); out = buf;
     } else if (rgb) {
-        out = std::format(L"rgb({},{},{})", r, g, b);
+        wchar_t buf[32]; swprintf_s(buf, L"rgb(%d,%d,%d)", r, g, b); out = buf;
     } else if (cmyk) {
         const double rr = r / 255.0, gg = g / 255.0, bb = b / 255.0;
         const double k = 1.0 - std::max({ rr, gg, bb });
@@ -800,17 +697,28 @@ void MainWindow::CopyColor(bool hex, bool rgb, bool cmyk) {
             m = int(std::lround((1 - gg - k) / (1 - k) * 100));
             y = int(std::lround((1 - bb - k) / (1 - k) * 100));
         }
-        out = std::format(L"cmyk({},{},{},{})", c, m, y, int(std::lround(k * 100)));
+        wchar_t buf[48];
+        swprintf_s(buf, L"cmyk(%d,%d,%d,%d)", c, m, y, int(std::lround(k * 100)));
+        out = buf;
     }
     if (!out.empty()) dui::Clipboard::WriteText(out);
+    sc::SetExitCode(hex ? sc::kExitCopyHex : rgb ? sc::kExitCopyRgb : sc::kExitCopyCmyk);
     // 取色完成即退出：与复制图片 / 保存一致，复制颜色后立即关闭（无钉窗则退出进程）。
+    Close();
+}
+
+void MainWindow::CopyMousePos() {
+    POINT cur{}; ::GetCursorPos(&cur);
+    wchar_t buf[32]; swprintf_s(buf, L"%ld,%ld", cur.x, cur.y);
+    dui::Clipboard::WriteText(buf);
+    sc::SetExitCode(sc::kExitCopyMousePos);
     Close();
 }
 
 void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
     if (stage_ == Stage::Selecting) {
         if (picker_) { picker_->Hide(); SetPickerCaptureVisible(false); }
-        if (e.button == dui::PointerButton::Right) { Close(); return; }
+        if (e.button == dui::PointerButton::Right) { sc::SetExitCode(sc::kExitRightClick); Close(); return; }
         // 按下不立刻清空选区：按落点处命中的窗口高亮矩形作为候选 —— 直接松开
         // 就是"单击选中该窗口"，按住拖动超过 3 DIP 才切换为自由框选。
         selDip_ = dui::Rect{};
@@ -822,7 +730,7 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
         e.handled = true;
         return;
     }
-    if (e.button == dui::PointerButton::Right) { Close(); return; }
+    if (e.button == dui::PointerButton::Right) { sc::SetExitCode(sc::kExitRightClick); Close(); return; }
 
     // 结束编辑的那次点击只收尾（原项目 ShapeText::mouseDown 的"点框外 = 结束编辑"）：
     // blur 在指针派发前就完成了提交，靠提交时间戳识别这次点击，不再新建文本 / 开笔。
@@ -1034,74 +942,27 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
     }
     if (resizingShape_) {
         const float s = Scale();
-        if (!BoxResizeShape(shapeBackup_)) {
-            // 端点/圆心拖拽：直接改锚点（图像像素），不走包围盒等比映射 ——
-            // 对齐目标项目各 Shape 拖 dragger 的语义（箭头/直线改起终点、
-            // 涂抹改笔画首尾、序号挪圆心）。
+        if (!sc::BoxResizeShape(shapeBackup_)) {
+            // 端点/圆心拖拽：直接改锚点（图像像素），与钉图窗口共用 sc::DragShapeAnchor
+            //（箭头/直线改起终点、涂抹改笔画首尾、序号挪圆心/转向/改半径）。
             doc_.shapes[selectedShape_] = shapeBackup_;
             auto& sh = doc_.shapes[selectedShape_];
             const auto ip = ClientToImage(e.pos, s);
             const auto sp = SelPx();
             const float px = ip.x - sp.x, py = ip.y - sp.y;
-            const bool first = shapeDragHandle_ == 0;
-            switch (shapeBackup_.tool) {
-            case sc::Tool::Arrow:
-                if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
-                else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
-                break;
-            case sc::Tool::Line:
-                // 自由路径的端点拖拽：继续画自由路径 / Shift 直线（见 ExtendFreePath）
-                ExtendFreePath(sh, first, px, py);
-                break;
-            case sc::Tool::Mosaic:
-            case sc::Tool::Eraser:
-                if (shapeBackup_.filled) {
-                    if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
-                    else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
-                } else {
-                    // 涂抹模式：端点拖拽与自由路径线条同一语义 —— 继续画自由路径
-                    //（Shift 直线），而不是把首/尾点直接拉过去连成一条直线。
-                    ExtendFreePath(sh, first, px, py);
-                }
-                break;
-            case sc::Tool::Number:
-                if (first) {   // 圆心 = 整体移动
-                    sh.x0 = int(std::lround(px));
-                    sh.y0 = int(std::lround(py));
-                } else if (shapeDragHandle_ == 1) {   // 嘴尖 = 转向
-                    constexpr float kPi = 3.14159265358979323846f;
-                    sh.angleDeg = std::atan2(py - float(shapeBackup_.y0),
-                                             px - float(shapeBackup_.x0)) * 180.f / kPi;
-                } else {                              // 对面中点 = 改半径（8..86 = 滑块值域）
-                    const float d = std::hypot(px - float(shapeBackup_.x0),
-                                               py - float(shapeBackup_.y0));
-                    sh.width = int(std::clamp(std::lround(d), 8L, 86L));
-                }
-                break;
-            default: break;
-            }
+            const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            sc::DragShapeAnchor(sh, shapeBackup_, shapeDragHandle_, { px, py },
+                                extendTrail_, shift);
             shapeChanged_ = true;
             RefreshShapes();
             UpdateShapeOverlay();
             e.handled = true;
             return;
         }
-        dui::Rect r{ shapeDownBounds.x / s, shapeDownBounds.y / s,
-                     shapeDownBounds.w / s, shapeDownBounds.h / s };
-        const float dx = e.pos.x - shapeDownLocal.x, dy = e.pos.y - shapeDownLocal.y;
-        switch (shapeDragHandle_) {
-        case 0: r.x += dx; r.w -= dx; break;
-        case 1: r.y += dy; r.h -= dy; break;
-        case 2: r.w += dx; break;
-        case 3: r.h += dy; break;
-        case 4: r.x += dx; r.y += dy; r.w -= dx; r.h -= dy; break;
-        case 5: r.w += dx; r.y += dy; r.h -= dy; break;
-        case 6: r.w += dx; r.h += dy; break;
-        case 7: r.x += dx; r.w -= dx; r.h += dy; break;
-        default: break;
-        }
-        r.w = std::max(6.f, r.w);
-        r.h = std::max(6.f, r.h);
+        const dui::Rect r = ResizeRectByHandle(
+            { shapeDownBounds.x / s, shapeDownBounds.y / s,
+              shapeDownBounds.w / s, shapeDownBounds.h / s },
+            shapeDragHandle_, e.pos.x - shapeDownLocal.x, e.pos.y - shapeDownLocal.y, 6.f);
         shapeChanged_ = true;
         doc_.shapes[selectedShape_] = shapeBackup_;
         doc_.shapes[selectedShape_].ResizeFromBounds(shapeDownBounds, ClientToImageRect(r, s));
@@ -1125,22 +986,8 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
         return;
     }
     if (resizingSel_) {
-        const float dx = e.pos.x - downLocal.x, dy = e.pos.y - downLocal.y;
-        dui::Rect r = downSelDip;
-        switch (dragHandle_) {
-        case 0: r.x += dx; r.w -= dx; break;
-        case 1: r.y += dy; r.h -= dy; break;
-        case 2: r.w += dx; break;
-        case 3: r.h += dy; break;
-        case 4: r.x += dx; r.y += dy; r.w -= dx; r.h -= dy; break;
-        case 5: r.w += dx; r.y += dy; r.h -= dy; break;
-        case 6: r.w += dx; r.h += dy; break;
-        case 7: r.x += dx; r.w -= dx; r.h += dy; break;
-        default: break;
-        }
-        r.w = std::max(8.f, r.w);
-        r.h = std::max(8.f, r.h);
-        selDip_ = r;
+        selDip_ = ResizeRectByHandle(downSelDip, dragHandle_,
+                                     e.pos.x - downLocal.x, e.pos.y - downLocal.y, 8.f);
         UpdateSelDip();
         // 同上：选区缩放（原点变了）→ 形状按原点差反向平移，屏幕位置不动。
         RebaseShapesToSelection(SelPx());
@@ -1277,7 +1124,7 @@ bool MainWindow::OnKey(dui::KeyEvent& e) {
         }
     }
     if (!e.ctrl) {
-        if (e.key == VK_ESCAPE) { Close(); return true; }
+        if (e.key == VK_ESCAPE) { sc::SetExitCode(sc::kExitEscape); Close(); return true; }
         if ((e.key == VK_DELETE || e.key == VK_BACK) && selectedShape_ >= 0) {
             DeleteSelectedShape();
             return true;
@@ -1295,10 +1142,10 @@ bool MainWindow::OnKey(dui::KeyEvent& e) {
     case 'R': CopyColor(false, true, false); return true;
     case 'H': CopyColor(true, false, false); return true;
     case 'K': CopyColor(false, false, true); return true;
+    case 'P': CopyMousePos(); return true;
     }
     if (stage_ == Stage::Marking) {
         switch (e.key) {
-        case 'P': DoPin(); return true;
         case 'S': DoSave(); return true;
         case 'C': DoCopy(); return true;
         case 'Z': if (doc_.Undo()) { ClearShapeSelection(); ApplyDoc(); } return true;
@@ -1326,7 +1173,8 @@ void MainWindow::StartTextInput(dui::Vec2 posImg, int existingShape, dui::Vec2 c
         isNumber = sh.tool == sc::Tool::Number;
         color = sh.color;
         fsDip = float(std::max(10, sh.width)) / s;
-        text = isNumber ? std::to_wstring(sh.number) : sh.text;
+        if (isNumber) { wchar_t nb[16]; swprintf_s(nb, L"%d", sh.number); text = nb; }
+        else text = sh.text;
     } else if (subToolbar_) {
         const ToolStyle st = subToolbar_->Style();
         color = st.color;
@@ -1587,11 +1435,24 @@ void MainWindow::DoSave() {
                                screen_.w, screen_.h, SelOriginPx()))
         return;   // 离屏渲染 → 导出前合成一次
     if (doc_.work.empty()) return;
+    // --path 指定了保存路径：不弹对话框，直接写入（目录自动取名，文件覆盖写）。
+    if (sc::HasSavePath()) {
+        sc::ImageFormat fmt = sc::ImageFormat::Png;
+        const std::wstring path = sc::ResolveSavePath(fmt);
+        if (!path.empty() && doc_.work.Save(path.c_str(), fmt)) {
+            sc::SetExitCode(sc::kExitSaveFile);
+            Close();
+        }
+        return;
+    }
     static const dui::FileTypeFilter kFilters[] = {
         { L"PNG 图片", L"*.png" }, { L"JPEG 图片", L"*.jpg" }, { L"BMP 图片", L"*.bmp" },
     };
+    // 保存对话框预填默认文件名：YYMMDDHHmmSS毫秒.png（如 261223143005123.png）
+    const std::wstring defaultName = sc::TimestampFileName();
     auto r = SaveFile(dui::SaveFileOptions{
-        .title = L"保存图片", .filters = kFilters, .filterIndex = 0, .defaultExtension = L"png",
+        .title = L"保存图片", .initialPath = defaultName.c_str(), .filters = kFilters,
+        .filterIndex = 0, .defaultExtension = L"png",
     });
     if (!r.IsOk()) return;
     const dui::String& path = r.Value();
@@ -1601,17 +1462,25 @@ void MainWindow::DoSave() {
         if (ext == L".jpg" || ext == L".jpeg") fmt = sc::ImageFormat::Jpeg;
         else if (ext == L".bmp") fmt = sc::ImageFormat::Bmp;
     }
-    if (doc_.work.Save(path.c_str(), fmt)) Close();
+    if (doc_.work.Save(path.c_str(), fmt)) {
+        sc::SetExitCode(sc::kExitSaveFile);
+        Close();
+    }
 }
 
 void MainWindow::DoCopy() {
     if (!doc_.ComposeForExport(*this, mark_->TextureId(), shot_->TextureId(),
                                screen_.w, screen_.h, SelOriginPx()))
         return;   // 离屏渲染 → 导出前合成一次
-    if (doc_.work.CopyToClipboard()) Close();
+    if (doc_.work.CopyToClipboard()) {
+        sc::SetExitCode(sc::kExitCopyClipboard);
+        Close();
+    }
 }
 
 bool MainWindow::OnClosing() {
+    // 拖拽框选 --cap:custom 结束时由 FinishSelection 走 DoSave/DoCopy 设置退出码；
+    // 其它关闭（如未指定原因）保持未定义，不覆盖已设置的原因。
     if (onExit) onExit();
     return true;
 }

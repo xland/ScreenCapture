@@ -9,9 +9,9 @@ public:
 
     void Set(const sc::Raster& r) {
         if (r.empty()) { Clear(); return; }
-        // dui::Image::SetPixels 接管 vector 所有权；复制一份，源 Raster 保持独立。
-        std::vector<uint8_t> copy = r.px;
-        SetPixels(static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h), std::move(copy));
+        // 像素缓冲与 Raster 共享（不复制整块位图）；纹理与 Raster 各自持有
+        // 同一 shared_ptr，任一方释放都不会丢失数据。
+        SetPixelsShared(static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h), r.px);
         // Image::SetPixels 在尺寸不变时只更新纹理像素、不标脏（见 Image.cpp），
         // 必须显式请求重绘，否则放大镜内容更新了却永远停在首帧。
         InvalidatePaint();

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Shape.h"
+#include "Overlay.h"   // HandlePoints / 夹点几何（ShapeDraggersDip 复用同一份 8 点顺序）
 
 namespace sc {
 
@@ -196,6 +197,147 @@ void Shape::ResizeFromBounds(const dui::Rect& from, const dui::Rect& to) {
             pt.y = static_cast<float>(mapY(static_cast<int>(pt.y)));
         }
         break;
+    }
+}
+
+std::vector<dui::Vec2> ShapeDraggersDip(const Shape& sh, const ShapeView& view) {
+    std::vector<dui::Vec2> out;
+    const auto pt = [&](float px, float py) {
+        out.push_back(view.ToDip(dui::Vec2{ px, py }));
+    };
+    switch (sh.tool) {
+    case Tool::Rect:
+    case Tool::Ellipse: {
+        // 包围盒 8 夹点（四角 + 四边中点，目标项目 ShapeRect/ShapeEllipse 同款）。
+        const auto b = sh.Bounds();
+        for (const auto& p : HandlePoints(view.ToDip(b))) out.push_back(p);
+        break;
+    }
+    case Tool::Arrow:
+        pt(float(sh.x0), float(sh.y0));   // 起点
+        pt(float(sh.x1), float(sh.y1));   // 终点
+        break;
+    case Tool::Line:
+        // 线条：自由路径 → 夹点是路径首/尾；Shift 直线时同样就是起终点。
+        if (sh.pts.size() >= 2) {
+            pt(sh.pts.front().x, sh.pts.front().y);
+            pt(sh.pts.back().x, sh.pts.back().y);
+        } else {
+            pt(float(sh.x0), float(sh.y0));
+            pt(float(sh.x1), float(sh.y1));
+        }
+        break;
+    case Tool::Mosaic:
+    case Tool::Eraser:
+        if (sh.filled) {
+            // 矩形模式：包围盒 8 夹点（与矩形同款）；涂抹模式：起点/终点两角。
+            const auto b = sh.Bounds();
+            for (const auto& p : HandlePoints(view.ToDip(b))) out.push_back(p);
+        } else if (sh.pts.size() >= 2) {  // 涂抹模式：笔画首/尾
+            pt(sh.pts.front().x, sh.pts.front().y);
+            pt(sh.pts.back().x, sh.pts.back().y);
+        }
+        break;
+    case Tool::Number: {
+        // 圆心 / 嘴尖 / 对面中点（目标项目 ShapeNumber 三个 dragger 同款）
+        const float r = float(std::max(8, sh.width));
+        constexpr float kPi = 3.14159265358979323846f;
+        const float rad = sh.angleDeg * kPi / 180.f;
+        pt(float(sh.x0), float(sh.y0));
+        const float tr = r + r / 3.f;
+        pt(float(sh.x0) + tr * std::cos(rad), float(sh.y0) + tr * std::sin(rad));
+        pt(float(sh.x0) - r * std::cos(rad), float(sh.y0) - r * std::sin(rad));
+        break;
+    }
+    case Tool::Text:
+    case Tool::Curve:
+    default:
+        break;                            // 无夹点（目标项目文本/画笔同款）
+    }
+    return out;
+}
+
+void AppendExtendTrail(std::vector<dui::Vec2>& trail, dui::Vec2 p, dui::Vec2 anchor) {
+    // 鼠标事件比像素密：与上一个点（首点则与锚点）距离不足 1 图像像素的抖动
+    // 丢掉，否则路径会堆满重合点（SDF 描边每点都要算一遍距离）。
+    const dui::Vec2& ref = trail.empty() ? anchor : trail.back();
+    const float dx = p.x - ref.x, dy = p.y - ref.y;
+    if (dx * dx + dy * dy < 1.f) return;
+    trail.push_back(p);
+}
+
+void ExtendFreePath(Shape& sh, const Shape& backup, std::vector<dui::Vec2>& trail,
+                    bool first, float px, float py, bool shift) {
+    if (backup.pts.size() >= 2) {
+        if (shift) {
+            trail.clear();     // 切到直线：丢掉已累积的自由延伸
+            if (first) sh.pts.front() = { px, py };
+            else       sh.pts.back()  = { px, py };
+        } else {
+            // 锚点取拖拽开始时的原端点（backup），避免把延伸轨迹本身当锚点
+            const dui::Vec2 anchor = first ? backup.pts.front() : backup.pts.back();
+            AppendExtendTrail(trail, { px, py }, anchor);
+            std::vector<dui::Vec2> pts;
+            pts.reserve(backup.pts.size() + trail.size());
+            if (first) {
+                // 首端延伸：轨迹是按时间顺序记的，倒序插到路径最前
+                for (auto it = trail.rbegin(); it != trail.rend(); ++it) pts.push_back(*it);
+            }
+            for (const auto& q : backup.pts) pts.push_back(q);
+            if (!first) {
+                for (const auto& q : trail) pts.push_back(q);
+            }
+            sh.pts = std::move(pts);
+        }
+        // 端点字段同步镜像（夹点 / 命中 / 包围盒都按起终点读）
+        sh.x0 = int(std::lround(sh.pts.front().x));
+        sh.y0 = int(std::lround(sh.pts.front().y));
+        sh.x1 = int(std::lround(sh.pts.back().x));
+        sh.y1 = int(std::lround(sh.pts.back().y));
+    } else {
+        if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
+        else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
+    }
+}
+
+bool DragShapeAnchor(Shape& sh, const Shape& backup, int handle, dui::Vec2 pPx,
+                     std::vector<dui::Vec2>& trail, bool shift) {
+    const float px = pPx.x, py = pPx.y;
+    const bool first = (handle == 0);
+    switch (backup.tool) {
+    case Tool::Arrow:
+        if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
+        else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
+        return true;
+    case Tool::Line:
+        // 自由路径的端点拖拽：继续画自由路径 / Shift 直线
+        ExtendFreePath(sh, backup, trail, first, px, py, shift);
+        return true;
+    case Tool::Mosaic:
+    case Tool::Eraser:
+        if (backup.filled) {
+            if (first) { sh.x0 = int(std::lround(px)); sh.y0 = int(std::lround(py)); }
+            else       { sh.x1 = int(std::lround(px)); sh.y1 = int(std::lround(py)); }
+        } else {
+            // 涂抹模式：端点拖拽与自由路径线条同一语义 —— 继续画自由路径（Shift 直线）
+            ExtendFreePath(sh, backup, trail, first, px, py, shift);
+        }
+        return true;
+    case Tool::Number:
+        if (first) {   // 圆心 = 整体移动
+            sh.x0 = int(std::lround(px));
+            sh.y0 = int(std::lround(py));
+        } else if (handle == 1) {   // 嘴尖 = 转向
+            constexpr float kPi = 3.14159265358979323846f;
+            sh.angleDeg = std::atan2(py - float(backup.y0),
+                                     px - float(backup.x0)) * 180.f / kPi;
+        } else {                    // 对面中点 = 改半径（8..86 = 滑块值域）
+            const float d = std::hypot(px - float(backup.x0), py - float(backup.y0));
+            sh.width = int(std::clamp(std::lround(d), 8L, 86L));
+        }
+        return true;
+    default:
+        return false;
     }
 }
 

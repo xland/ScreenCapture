@@ -32,7 +32,11 @@ bool SliderRangeFor(sc::Tool tool, float& lo, float& hi);
 class ToolSlider final : public dui::Panel {
 public:
     using ValueChanged = std::function<void(float)>;
+    // 悬停/拖动提示回调：localX = 指针在滑轨内的本地 x（0..kTrackW），
+    // value = 该处的逻辑值，show = 是否显示提示（离开/拖出后为 false）。
+    using TipHandler = std::function<void(float localX, float value, bool show)>;
     ValueChanged onValueChanged;
+    TipHandler onTip;
 
     ToolSlider();
     void Configure(float min, float max, float value);
@@ -44,10 +48,16 @@ private:
     dui::Panel* thumb_ = nullptr;
     float min_ = 1.f, max_ = 20.f, value_ = 2.f;
     bool dragging_ = false;
+    float ValueAt(float localX) const;
+    void NotifyTip(float clientX, float value, bool show);
     void Apply();
+    void DragTo(float clientX);
+    void OnEnter(dui::PointerEvent& e);
+    void OnLeave(dui::PointerEvent& e);
     void OnDown(dui::PointerEvent& e);
     void OnMove(dui::PointerEvent& e);
     void OnUp(dui::PointerEvent& e);
+    void OnWheelEvent(dui::WheelEvent& e);
 };
 
 // 主工具栏：原项目 ToolMain 的九工具 + 撤销/重做 + 钉住/保存/复制。
@@ -81,6 +91,7 @@ private:
     void ApplyRootStyle();
     void RefreshHighlight();
     dui::Panel* AddIconBtn(wchar_t glyph);
+    dui::Panel* AddIconBtn(dui::IconName name);
     dui::Panel* AddSeparator();
 };
 
@@ -109,6 +120,11 @@ private:
     ToolSlider* slider_ = nullptr;
     std::vector<dui::Panel*> colorBtns_;
     std::vector<dui::Icon*> checkIcons_;
+    // 滑块悬停提示：绝对定位的小标签，悬浮在子工具条正上方（属根节点，
+    // 画在内容之后，不被后续兄弟节点盖住）。
+    dui::Panel* tip_ = nullptr;
+    dui::Text* tipText_ = nullptr;
+    dui::String tipShownValue_;   // 提示当前显示的文字（值未变不重设，避免重复重排）
     std::array<ToolStyle, 16> styles_{};
     sc::Tool tool_ = sc::Tool::None;
 
@@ -116,5 +132,6 @@ private:
     void Rebuild();
     void RefreshToggle();
     void RefreshColors();
+    void UpdateTip(float sliderLocalX, float value, bool show);
     void ApplyRootStyle();
 };

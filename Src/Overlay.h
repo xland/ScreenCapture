@@ -31,3 +31,11 @@ private:
 
 // 选区8个把手的 DIP 中心点（顺序同 Overlay::HitHandle）。
 std::array<dui::Vec2, 8> HandlePoints(const dui::Rect& sel);
+
+// 夹点下标 → 方向光标：0/1/2/3 = 左/上/右/下边，4..7 = 左上/右上/右下/左下角。
+dui::Cursor HandleCursor(int handle);
+
+// 按把手（0..7 同上）拖拽把矩形 from 的对应边/角移动 (dx, dy)（DIP），
+// 宽高不小于 minSize。选区缩放与矩形/椭圆形状缩放共用同一份几何逻辑。
+dui::Rect ResizeRectByHandle(const dui::Rect& from, int handle, float dx, float dy,
+                             float minSize);

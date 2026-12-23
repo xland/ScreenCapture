@@ -38,6 +38,35 @@ std::array<dui::Vec2, 8> HandlePoints(const dui::Rect& r) {
     };
 }
 
+dui::Cursor HandleCursor(int handle) {
+    switch (handle) {
+    case 0: case 2: return dui::Cursor::SizeWE;
+    case 1: case 3: return dui::Cursor::SizeNS;
+    case 4: case 6: return dui::Cursor::SizeNWSE;
+    case 5: case 7: return dui::Cursor::SizeNESW;
+    default: return dui::Cursor::Arrow;
+    }
+}
+
+dui::Rect ResizeRectByHandle(const dui::Rect& from, int handle, float dx, float dy,
+                             float minSize) {
+    dui::Rect r = from;
+    switch (handle) {
+    case 0: r.x += dx; r.w -= dx; break;
+    case 1: r.y += dy; r.h -= dy; break;
+    case 2: r.w += dx; break;
+    case 3: r.h += dy; break;
+    case 4: r.x += dx; r.y += dy; r.w -= dx; r.h -= dy; break;
+    case 5: r.w += dx; r.y += dy; r.h -= dy; break;
+    case 6: r.w += dx; r.h += dy; break;
+    case 7: r.x += dx; r.w -= dx; r.h += dy; break;
+    default: break;
+    }
+    r.w = std::max(minSize, r.w);
+    r.h = std::max(minSize, r.h);
+    return r;
+}
+
 Overlay::Overlay() {
     label_ = AddChild<dui::Panel>(LabelBoxStyle(0.f, 0.f, 1.f, false));
     labelText_ = label_->AddChild<dui::Text>(LabelTextStyle());
@@ -117,6 +146,9 @@ void Overlay::OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx, f
 }
 
 int Overlay::HitHandle(dui::Vec2 pt, float tol) const {
+    // 不显示把手（如形状没有夹点 / 空闲未悬停）时不参与命中，避免拿默认 8 点或
+    // 上一次的旧夹点误判。
+    if (!showHandles) return -1;
     if (!handles.empty()) {
         for (size_t i = 0; i < handles.size(); ++i) {
             if (std::fabs(pt.x - handles[i].x) <= tol && std::fabs(pt.y - handles[i].y) <= tol)

@@ -72,7 +72,7 @@ void Picker::Update(const sc::Raster& base, int px, int py, float scale) {
     sc::Raster lens;
     lens.w = kSrcW * kZoom;
     lens.h = kSrcH * kZoom;
-    lens.px.resize(static_cast<size_t>(lens.w) * lens.h * 4);
+    lens.px->resize(static_cast<size_t>(lens.w) * lens.h * 4);
     const int x0 = px - kSrcW / 2, y0 = py - kSrcH / 2;
     const int half = static_cast<int>(std::ceil(kCrossHalf * scale));
     const int cx = lens.w / 2, cy = lens.h / 2;
@@ -86,7 +86,7 @@ void Picker::Update(const sc::Raster& base, int px, int py, float scale) {
                 auto [pr, pg, pb] = base.GetRGB(sx, sy);
                 rr = pr; gg = pg; bb = pb;
             }
-            uint8_t* d = lens.px.data() + (static_cast<size_t>(y) * lens.w + x) * 4;
+            uint8_t* d = lens.px->data() + (static_cast<size_t>(y) * lens.w + x) * 4;
             d[0] = static_cast<uint8_t>(bb); d[1] = static_cast<uint8_t>(gg);
             d[2] = static_cast<uint8_t>(rr); d[3] = valid ? 255 : 0;
 
@@ -128,7 +128,7 @@ void Picker::Update(const sc::Raster& base, int px, int py, float scale) {
                static_cast<int>(std::lround(k * 100)));           texts_[2]->SetText(buf);
     POINT cur{};
     ::GetCursorPos(&cur);
-    swprintf_s(buf, L"POS : X:%ld Y:%ld", cur.x, cur.y);            texts_[3]->SetText(buf);
+    swprintf_s(buf, L"POS (Ctrl+P) : X:%ld Y:%ld", cur.x, cur.y);   texts_[3]->SetText(buf);
     InvalidatePaint();
 }
 

@@ -71,6 +71,13 @@ private:
     sc::Shape shapeBackup_;
     ULONGLONG lastShapeDownTick_ = 0;
     int lastShapeDownIdx_ = -1;
+    // 空闲态连击判定（双击钉图 = 复制合成图到剪切板）：时间 + 位置双阈值。
+    ULONGLONG lastClickTick_ = 0;
+    dui::Vec2 lastClickPos_{};
+    bool lastClickValid_ = false;
+    // 自由路径端点拖拽时累积的鼠标轨迹（图像像素）：与截图窗口共用
+    // sc::DragShapeAnchor / sc::ExtendFreePath（默认续画自由路径，Shift 拉直）。
+    std::vector<dui::Vec2> extendTrail_;
 
     // 窗口应取的屏幕矩形（物理像素）：钉图矩形 + 四周蓝边 + 下方工具栏条。
     dui::Rect DesiredBounds(const dui::Vec2& msz, bool showSub, const dui::Vec2& ssz) const;
@@ -96,9 +103,12 @@ private:
     void DeleteSelectedShape();
     void CommitShapeEdit();
     void CopyColor(bool hex, bool rgb, bool cmyk);
+    void CopyMousePos();
 
     // 客户区 DIP ↔ 图像物理像素（底图按 contain 适配后居中显示）。
     dui::Rect ImageRectDip() const;      // 底图实际显示矩形（客户区绝对 DIP）
+    // 形状图像像素 ↔ 客户区 DIP 换算（origin = 底图显示矩形左上角、比例 = 显示/图像尺寸）。
+    sc::ShapeView ShapeXform() const;
     dui::Vec2 ClientToImage(dui::Vec2 pDip) const;
     dui::Rect ImageToClientRect(const dui::Rect& img) const;
     // clickDip：再编辑时鼠标点击的客户区 DIP 位置；有效（>=0）则光标落到点击处。
@@ -106,9 +116,11 @@ private:
     void StartTextInput(dui::Vec2 posImg, int existingShape = -1,
                         dui::Vec2 clickDip = dui::Vec2{ -1.f, -1.f });
     void CommitTextInput();
+    void OnTextEditorDown(dui::PointerEvent& e);
 
     void OnImageDown(dui::PointerEvent&);
     void OnImageMove(dui::PointerEvent&);
     void OnImageUp(dui::PointerEvent&);
+    void OnImageWheel(dui::WheelEvent&);
     bool OnKey(dui::KeyEvent&);
 };

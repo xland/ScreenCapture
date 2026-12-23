@@ -15,14 +15,42 @@ constexpr ToolDef kTools[] = {
     { sc::Tool::Eraser,  L'\uE6BE' },   // 橡皮擦
 };
 constexpr wchar_t kGlyphUndo = L'\uED85', kGlyphRedo = L'\uED8A';
-constexpr wchar_t kGlyphPin  = L'\uE6A2', kGlyphSave = L'\uE608', kGlyphCopy = L'\uE6AD';
-constexpr wchar_t kGlyphCheck = L'\uE6AD';
 constexpr float kBtn = 32.f, kSep = 1.f, kIcon = 13.f;  // 原项目图标字号 13
 constexpr dui::Color kWhite = 0xFFFFFFFF, kBorder = 0xFFA8A8A8;
 constexpr dui::Color kToolbarBorder = 0xFF1677FF;   // 两个工具条的 1px 蓝框
 
 constexpr dui::Color kHover = 0xFFF2F2F2, kSelected = 0xFFE6F4FF;
+// 子工具条调色盘（红/橙/绿/青/蓝/紫/粉/黑）：不含白色（白底上看不见色块）。
+constexpr dui::Color kPalette[] = {
+    0xFFCF1322, 0xFFD48806, 0xFF389E0D, 0xFF13C2C2, 0xFF0958D9,
+    0xFF722ED1, 0xFFEB2F96, 0xFF000000,
+};
 constexpr dui::Color kTransparent = 0x00000000, kInk = 0xFF333333;
+
+// ToolSlider 导轨宽 / 圆形滑块直径（DIP）：滑块中心沿 [d/2, 导轨宽-d/2] 移动。
+constexpr float kTrackW = 80.f, kThumbD = 8.f;
+// 滑块悬停提示：盒尺寸 / 底部小三角箭头（宽 × 高，底边贴盒底向下指）/
+// 盒底边探入子工具条顶边的深度（DIP，正数=向下压低）。
+constexpr float kTipW = 34.f, kTipH = 18.f, kArrowW = 8.f, kArrowH = 4.f, kTipDrop = 9.f;
+// 80% 不透明（alpha = 204/255 = 0.8）的黑色底。
+constexpr dui::Color kTipBg = 0xCC000000;
+
+// 提示底部的小三角箭头：自绘实心三角。不用旋转方块 —— 方块上半截落在半透明
+// 提示盒内会与盒底双重混合，叠出一块发黑的菱形。
+// 用多边形填充（与选区箭头/标号同一原语，渲染路径已验证）；不用 FillTriangle
+// （实测其 SDF 三角形分支未裁出三角，整个 quad 被填满，显示为小方块）。
+class TipArrow final : public dui::Panel {
+protected:
+    void OnPaint(dui::graphics::Painter& p, const dui::StyleContext&, float scale) override {
+        const dui::Rect b = Bounds();
+        const dui::Vec2 tri[3] = {
+            { b.x, b.y },
+            { b.Right(), b.y },
+            { b.x + b.w * 0.5f, b.Bottom() },
+        };
+        p.FillPolygon(tri, 3, kTipBg, scale);
+    }
+};
 
 // DUI 的状态变体定义在 Style 上（Style::When），元素只持有状态位。
 // 选中/常态切换要重建整份样式，否则 hover 变体会停留在旧颜色。
@@ -51,7 +79,8 @@ dui::Style SubColorBtnStyle(dui::Color bg, dui::Color hover) {
     dui::Style s;
     s.Position(dui::Position::Relative)
      .FlexShrink(0.f)
-     .Padding(dui::Thickness(0.f, (kBtn - kIcon) * 0.5f))
+     .Width(28.f)
+     .Padding(dui::Thickness(0.f))
      .Background(bg)
      .JustifyContent(dui::Justify::Center).AlignItems(dui::Align::Center)
      .When(dui::State::Hover, dui::Style().Background(hover));
@@ -135,20 +164,27 @@ bool SliderRangeFor(sc::Tool tool, float& lo, float& hi) {
 ToolSlider::ToolSlider() {
     SetStyle(dui::Style()
         .Position(dui::Position::Relative)
-        .Width(80.f).Height(29.5f).FlexShrink(0.f)
+        .Width(kTrackW).Height(29.5f).FlexShrink(0.f)
+        // 滑块（含导轨）左右各留 3 DIP 间隙，不贴紧子工具条两侧。
+        .Margin(dui::Thickness(3.f, 0.f, 3.f, 0.f))
         .Background(kTransparent));
     AddChild<dui::Panel>(dui::Style()
         .Position(dui::Position::Absolute).Left(0.f).Top(13.75f)
-        .Width(80.f).Height(2.f).Background(0xFF888888));
+        .Width(kTrackW).Height(2.f).Background(0xFF888888));
     fill_ = AddChild<dui::Panel>(dui::Style()
         .Position(dui::Position::Absolute).Left(0.f).Top(13.75f)
         .Width(0.f).Height(2.f).Background(0xFF888888));
     thumb_ = AddChild<dui::Panel>(dui::Style()
-        .Position(dui::Position::Absolute).Left(0.f).Top(7.75f)
-        .Width(6.f).Height(14.f).Background(0xFF888888).CornerRadius(2.f));
+        .Position(dui::Position::Absolute).Left(0.f)
+        .Top((29.5f - kThumbD) * 0.5f)
+        .Width(kThumbD).Height(kThumbD).Background(0xFF888888)
+        .CornerRadius(kThumbD * 0.5f));
+    OnPointerEnter(this, &ToolSlider::OnEnter);
+    OnPointerLeave(this, &ToolSlider::OnLeave);
     OnPointerDown(this, &ToolSlider::OnDown);
     OnPointerMove(this, &ToolSlider::OnMove);
     OnPointerUp(this, &ToolSlider::OnUp);
+    OnWheel(this, &ToolSlider::OnWheelEvent);
 }
 
 void ToolSlider::Configure(float min, float max, float value) {
@@ -163,31 +199,94 @@ void ToolSlider::SetValue(float value) {
     Apply();
 }
 
+float ToolSlider::ValueAt(float localX) const {
+    // 滑块中心跟随指针：可拖区间 [kThumbD/2, kTrackW-kThumbD/2] 映射到 t∈[0,1]，
+    // 这样在滑块上按下不跳变，点导轨任意位置/拖到两端都能准确定位。
+    const float t = std::clamp((localX - kThumbD * 0.5f) / (kTrackW - kThumbD), 0.f, 1.f);
+    return static_cast<float>(std::lround(min_ + (max_ - min_) * t));
+}
+
+void ToolSlider::NotifyTip(float clientX, float value, bool show) {
+    if (!onTip) return;
+    const float localX = std::clamp(clientX - Bounds().x, 0.f, kTrackW);
+    onTip(localX, value, show);
+}
+
 void ToolSlider::Apply() {
     const float t = (max_ > min_) ? (value_ - min_) / (max_ - min_) : 0.f;
-    fill_->Set(dui::Prop::Width, 80.f * t);
-    thumb_->Set(dui::Prop::Left, t * (80.f - 6.f));
+    fill_->Set(dui::Prop::Width, kTrackW * t);
+    thumb_->Set(dui::Prop::Left, t * (kTrackW - kThumbD));
+}
+
+void ToolSlider::DragTo(float clientX) {
+    // PointerEvent::pos 是窗口客户区 DIP 坐标（与 Bounds() 同空间），**不是**滑块自身
+    // 的局部坐标；先减去滑块左边界才是 0..kTrackW 的本地 x。之前直接拿 e.pos.x / 80
+    // 算比例，子工具条在窗口里的位置往往已超过 80，结果永远被 clamp 成 1（最大值）。
+    const float localX = clientX - Bounds().x;
+    const float v = ValueAt(localX);
+    if (v == value_) return;
+    value_ = v;
+    Apply();
+    if (onValueChanged) onValueChanged(value_);
+}
+
+void ToolSlider::OnEnter(dui::PointerEvent& e) {
+    NotifyTip(e.pos.x, ValueAt(e.pos.x - Bounds().x), true);
+}
+
+void ToolSlider::OnLeave(dui::PointerEvent& e) {
+    if (dragging_) return;   // 拖动中（捕获）指针可能已移出窗口，提示继续显示
+    NotifyTip(e.pos.x, value_, false);
 }
 
 void ToolSlider::OnDown(dui::PointerEvent& e) {
-    if (e.button == dui::PointerButton::Right) return;
+    if (e.button != dui::PointerButton::Left) return;
+    // 元素级指针捕获：按住拖动时移出滑块范围（甚至移出子工具条）仍能收到 Move/Up，
+    // 框架在捕获期间把 Move/Up 直达本元素并换算到同一客户区坐标系。
+    SetCapture();
     dragging_ = true;
-    OnMove(e);
+    DragTo(e.pos.x);
+    NotifyTip(e.pos.x, value_, true);
+    e.handled = true;
 }
 
 void ToolSlider::OnMove(dui::PointerEvent& e) {
-    if (!dragging_) return;
-    const float t = std::clamp(e.pos.x / 80.f, 0.f, 1.f);
-    const float v = min_ + (max_ - min_) * t;
-    value_ = static_cast<float>(std::lround(v));
-    Apply();
-    if (onValueChanged) onValueChanged(value_);
+    if (!dragging_) {
+        // 悬停：提示鼠标所在位置对应的值（点导轨即会跳到的值）。
+        NotifyTip(e.pos.x, ValueAt(e.pos.x - Bounds().x), true);
+        return;
+    }
+    DragTo(e.pos.x);
+    NotifyTip(e.pos.x, value_, true);
     e.handled = true;
 }
 
 void ToolSlider::OnUp(dui::PointerEvent& e) {
+    if (!dragging_) return;
     dragging_ = false;
+    if (HasCapture()) ReleaseCapture();
+    const dui::Rect b = Bounds();
+    const bool inside = e.pos.x >= b.x && e.pos.x <= b.Right() &&
+                        e.pos.y >= b.y && e.pos.y <= b.Bottom();
+    NotifyTip(e.pos.x, value_, inside);
     e.handled = true;
+}
+
+void ToolSlider::OnWheelEvent(dui::WheelEvent& e) {
+    if (e.horizontal || e.delta == 0.f) return;
+    // 指针停在滑块区域（命中滑块或其轨道/圆点子项冒泡上来）时滚轮调值：
+    // 每格 1 个逻辑步长（值域本就是整数逻辑像素），向上增大、向下减小，夹在值域内。
+    // 即使已到边界也消费掉，避免滚轮继续冒泡给其他处理者。
+    e.handled = true;
+    const float v = std::clamp(value_ + (e.delta > 0.f ? 1.f : -1.f), min_, max_);
+    if (v == value_) return;
+    value_ = v;
+    Apply();
+    // 滚轮事件不带指针坐标：提示锚在滑块中心。
+    const float t = (max_ > min_) ? (value_ - min_) / (max_ - min_) : 0.f;
+    const float thumbCenterX = Bounds().x + t * (kTrackW - kThumbD) + kThumbD * 0.5f;
+    NotifyTip(thumbCenterX, value_, true);
+    if (onValueChanged) onValueChanged(value_);
 }
 
 // -------------------------------------------------------------- MainToolbar
@@ -216,11 +315,11 @@ MainToolbar::MainToolbar() {
     auto* redo = AddIconBtn(kGlyphRedo);
     redo->OnClick([this](dui::PointerEvent&) { if (onRedo) onRedo(); });
     AddSeparator();
-    pinBtn_ = AddIconBtn(kGlyphPin);
+    pinBtn_ = AddIconBtn(dui::IconName::Pinned);
     pinBtn_->OnClick([this](dui::PointerEvent&) { if (onPin) onPin(); });
-    auto* save = AddIconBtn(kGlyphSave);
+    auto* save = AddIconBtn(dui::IconName::Save);
     save->OnClick([this](dui::PointerEvent&) { if (onSave) onSave(); });
-    auto* copy = AddIconBtn(kGlyphCopy);
+    auto* copy = AddIconBtn(dui::IconName::Accept);
     copy->OnClick([this](dui::PointerEvent&) { if (onCopy) onCopy(); });
     SetTool(sc::Tool::None);
     SetShown(false);
@@ -238,8 +337,8 @@ void MainToolbar::ApplyRootStyle() {
         .Background(kWhite)
         // 1px 蓝框交给 DUI 画：边框带像素对齐（整物理像素），不会像手画描边那样
         // 在 1.25x/1.5x 缩放下摊成两行半透明、在白底上露出虚边。
-        // 边框由框架管线画在子元素之后（Frame::Collect），按钮 hover/选中背景
-        // 盖不住它；按钮高度走 flex Stretch（见 ApplyRootStyle），不溢出内容盒。
+        // 边框紧跟背景、画在子元素之前（Frame::Collect，见 Doc/CustomCtrl.md §2.3）；
+        // 按钮高度走 flex Stretch（见 ApplyRootStyle），不溢出内容盒，压不到边框。
         .BorderWidth(1.f).BorderColor(kToolbarBorder));
 }
 
@@ -248,6 +347,17 @@ dui::Panel* MainToolbar::AddIconBtn(wchar_t glyph) {
     auto* icon = b->AddChild<dui::Icon>(dui::Style()
         .Width(kIcon).Height(kIcon).FontSize(kIcon).Color(kInk));
     icon->SetGlyph(glyph, IconFamily());
+    btns_.push_back(b);
+    icons_.push_back(icon);
+    return b;
+}
+
+dui::Panel* MainToolbar::AddIconBtn(dui::IconName name) {
+    auto* b = AddChild<dui::Panel>(MainBtnStyle(kTransparent, kHover));
+    auto* icon = b->AddChild<dui::Icon>(dui::Style()
+        .Width(kIcon).Height(kIcon).FontSize(kIcon).Color(kInk));
+    // 使用 DUI 内置图标（Segoe MDL2 Assets 系统字体，不依赖 Res\iconfont.ttf）。
+    icon->SetIcon(name);
     btns_.push_back(b);
     icons_.push_back(icon);
     return b;
@@ -313,7 +423,7 @@ SubToolbar::SubToolbar() {
 }
 
 void SubToolbar::InitStyles() {
-    // 颜色默认值 = 原项目 selectColorIndex{0} = 九色盘第 0 位红 0xCF1322（所有工具
+    // 颜色默认值 = 原项目 selectColorIndex{0} = 调色盘第 0 位红 0xCF1322（所有工具
     // 统一；原项目按工具持久化 colorIndex，这里先给同款默认）。宽值取各工具滑块默认。
     styles_[static_cast<int>(sc::Tool::Rect)]    = { 0xFFCF1322,  2, false };
     styles_[static_cast<int>(sc::Tool::Ellipse)] = { 0xFFCF1322,  2, false };
@@ -365,6 +475,31 @@ void SubToolbar::SetTool(sc::Tool tool) {
     Set(dui::Prop::Visible, true);
 }
 
+// 滑块悬停提示：绝对定位标签，挂在根节点上（画在内容之后，不被兄弟节点遮住），
+// 固定在子工具条正上方，x 跟随指针位置。用 DUI 元素而非系统 Tooltip 窗口：
+// 与工具栏同一种渲染与 DPI 缩放，无 HWND 与延迟。
+void SubToolbar::UpdateTip(float sliderLocalX, float value, bool show) {
+    if (tip_ == nullptr || tipText_ == nullptr || slider_ == nullptr) return;
+    if (!show) {
+        tip_->Set(dui::Prop::Visible, false);
+        return;
+    }
+    const dui::Rect rb = Bounds();            // 根 border box（客户区绝对 DIP）
+    const dui::Rect sb = slider_->Bounds();
+    // 绝对定位相对根 padding box：根 border 1 + padding 1 → 内容起点偏移 2。
+    const float cx = (sb.x - rb.x - 2.f) + sliderLocalX;
+    const float maxLeft = std::max(1.f, rb.w - 2.f - kTipW - 1.f);
+    tip_->Set(dui::Prop::Left, std::clamp(cx - kTipW * 0.5f, 1.f, maxLeft));
+    tip_->Set(dui::Prop::Top, kTipDrop - 2.f - kTipH);   // 底边探入子工具条顶边 kTipDrop DIP
+    wchar_t tb[16]; swprintf_s(tb, L"%d", static_cast<int>(std::lround(value)));
+    const dui::String text = tb;
+    if (tipShownValue_ != text) {
+        tipShownValue_ = text;
+        tipText_->SetText(text);
+    }
+    tip_->Set(dui::Prop::Visible, true);
+}
+
 void SubToolbar::SetAnchor(float leftDip, float topDip) {
     Set(dui::Prop::Left, leftDip);
     Set(dui::Prop::Top, topDip);
@@ -411,35 +546,52 @@ void SubToolbar::Rebuild() {
         styles_[ToolIndex(tool_)].width = static_cast<int>(std::lround(v));
         if (onChanged) onChanged();
     };
+    // 滑块悬停提示（首次 Rebuild 时创建，之后常驻在根节点，隐藏重置）。
+    if (tip_ == nullptr) {
+        tip_ = AddChild<dui::Panel>(dui::Style()
+            .Position(dui::Position::Absolute).ZIndex(10)
+            .Left(0.f).Top(kTipDrop - 2.f - kTipH).Width(kTipW).Height(kTipH)
+            .Background(kTipBg).CornerRadius(4.f).Visible(false));
+        // 底部水平中心的小三角箭头：自绘实心三角，底边贴提示盒底边向下指。
+        // 文字单独绝对定位并置更高 ZIndex，避免被箭头盖住。
+        tip_->AddChild<TipArrow>(dui::Style()
+            .Position(dui::Position::Absolute).ZIndex(1)
+            .Left(kTipW * 0.5f - kArrowW * 0.5f).Top(kTipH)
+            .Width(kArrowW).Height(kArrowH));
+        tipText_ = tip_->AddChild<dui::Text>(L"", dui::Style()
+            .Position(dui::Position::Absolute).ZIndex(2)
+            .Left(0.f).Top((kTipH - 11.f) * 0.5f).Width(kTipW)
+            .TextAlign(dui::TextAlign::Center)
+            .FontSize(11.f).Color(0xFFFFFFFF).LineHeight(1.f));
+    } else {
+        tip_->Set(dui::Prop::Visible, false);
+    }
+    slider_->onTip = [this](float localX, float value, bool show) {
+        UpdateTip(localX, value, show);
+    };
 
     if (!cfg.colors) return;
-    static const dui::Color kColors[] = {
-        0xFFCF1322, 0xFFD48806, 0xFF389E0D, 0xFF13C2C2, 0xFF0958D9,
-        0xFF722ED1, 0xFFEB2F96, 0xFF000000, 0xFFFFFFFF,
-    };
-    for (int i = 0; i < 9; ++i) {
+    // 复选框图标略大于工具图标（14 DIP），色块更容易辨认。
+    constexpr float kSwatch = 14.f;
+    for (size_t i = 0; i < std::size(kPalette); ++i) {
         auto* b = content_->AddChild<dui::Panel>(SubColorBtnStyle(kTransparent, kHover));
-        auto* swatch = b->AddChild<dui::Panel>(dui::Style()
-            .Width(13.f).Height(13.f).Background(kColors[i]).CornerRadius(2.f));
-        if (i == 8) {
-            swatch->Set(dui::Prop::BorderWidth, 1.f);
-            swatch->Set(dui::Prop::BorderColor, kBorder);
-        }
-        auto* check = b->AddChild<dui::Icon>(dui::Style()
-            .Position(dui::Position::Absolute)
-            .Left((kBtn - 13.f) / 2.f).Top((kBtn - 2.5f - 13.f) / 2.f)
-            .Width(13.f).Height(13.f).FontSize(8.f)
-            .Color(i == 8 ? kInk : kWhite));
-        check->SetGlyph(kGlyphCheck, IconFamily());
-        check->Set(dui::Prop::Visible, kColors[i] == st.color);
+        // 颜色按钮图标本身就是颜色色块：未选中 = 实心方块 CheckboxFill，
+        // 选中 = 带镂空勾的实心方块 CheckboxFillChecked（DUI 内置图标）。
+        auto* icon = b->AddChild<dui::Icon>(dui::Style()
+            .Width(kSwatch).Height(kSwatch).Color(kPalette[i]));
+        // dui::Icon 的渲染字号只认 SetFontSize（样式 FontSize 不生效）。
+        icon->SetFontSize(kSwatch);
+        icon->SetIcon(dui::IconName::CheckboxFill);
         colorBtns_.push_back(b);
-        checkIcons_.push_back(check);
+        checkIcons_.push_back(icon);
         b->OnClick([this, i](dui::PointerEvent&) {
-            styles_[ToolIndex(tool_)].color = kColors[i];
+            styles_[ToolIndex(tool_)].color = kPalette[i];
             RefreshColors();
             if (onChanged) onChanged();
         });
     }
+    // 建完按当前颜色刷新一次：默认选中的红色按钮立即显示 CheckboxFillChecked。
+    RefreshColors();
 }
 
 void SubToolbar::RefreshToggle() {
@@ -450,11 +602,10 @@ void SubToolbar::RefreshToggle() {
 }
 
 void SubToolbar::RefreshColors() {
-    static const dui::Color kColors[] = {
-        0xFFCF1322, 0xFFD48806, 0xFF389E0D, 0xFF13C2C2, 0xFF0958D9,
-        0xFF722ED1, 0xFFEB2F96, 0xFF000000, 0xFFFFFFFF,
-    };
     const auto color = styles_[ToolIndex(tool_)].color;
-    for (size_t i = 0; i < checkIcons_.size(); ++i)
-        checkIcons_[i]->Set(dui::Prop::Visible, kColors[i] == color);
+    for (size_t i = 0; i < checkIcons_.size(); ++i) {
+        // 选中 = CheckboxFillChecked（带勾），未选中 = CheckboxFill（纯色块）。
+        checkIcons_[i]->SetIcon(kPalette[i] == color ? dui::IconName::CheckboxFillChecked
+                                                     : dui::IconName::CheckboxFill);
+    }
 }

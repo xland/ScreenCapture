@@ -60,13 +60,15 @@
       <!-- 体积优化（不损执行效率）：函数级链接 + 内联扩展，链接期剔除未引用/折叠相同代码 -->
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
+      <AdditionalOptions Condition="'$(Configuration)'=='Release'">/Gw %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <!-- 静态链接 DUI（无工程引用）：lib 路径直指 DUI 自己的产物目录。
-           注意：DUI 改动后要先单独重编 DUI（其自身解决方案/工程），再编本工程。 -->
-      <AdditionalLibraryDirectories>$(ProjectDir)..\DUI\DUI\Build\DUI\$(Configuration)\;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <!-- 静态链接 DUI（无工程引用）：lib 路径直指 DUI 自己的产物目录
+           （DUI.slnx 构建产物在 DUI\Build\DUI\<配置>\，不是 DUI\DUI\Build\...）。
+           注意：DUI 改动后要先单独重编 DUI，再编本工程。 -->
+      <AdditionalLibraryDirectories>$(ProjectDir)..\DUI\Build\DUI\$(Configuration)\;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>DUI.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Link Condition="'$(Configuration)'=='Release'">

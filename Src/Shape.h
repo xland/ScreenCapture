@@ -51,6 +51,54 @@ struct Shape {
 };
 
 // 形状列表的绘制 / 命中 / 撤销重做由 EditorDoc 管理（见 EditorDoc.h）。
+
+// 形状图像像素坐标 ↔ 客户区 DIP 的换算：形状坐标原点 = 底图显示矩形左上角。
+// 截图窗口：originDip = 选区左上角、pxToDip = 1/scale；钉图窗口：originDip = 底图
+// 显示矩形左上角、pxToDip = 显示尺寸 / 图像尺寸。两个窗口共用同一套夹点与拖拽逻辑。
+struct ShapeView {
+    dui::Vec2 originDip{};          // 形状图像像素 (0,0) 的客户区 DIP
+    dui::Vec2 pxToDip{ 1.f, 1.f };  // 图像像素 → DIP 比例
+    dui::Vec2 ToShapePx(dui::Vec2 pDip) const {
+        return { (pDip.x - originDip.x) / pxToDip.x, (pDip.y - originDip.y) / pxToDip.y };
+    }
+    dui::Vec2 ToDip(dui::Vec2 pPx) const {
+        return { originDip.x + pPx.x * pxToDip.x, originDip.y + pPx.y * pxToDip.y };
+    }
+    dui::Rect ToDip(const dui::Rect& rPx) const {
+        return { originDip.x + rPx.x * pxToDip.x, originDip.y + rPx.y * pxToDip.y,
+                 rPx.w * pxToDip.x, rPx.h * pxToDip.y };
+    }
+};
+
+// 形状夹点（客户区 DIP）：数量/位置对齐目标项目各 Shape::draggers ——
+// 矩形/椭圆/矩形模式马赛克/矩形模式橡皮擦 8（包围盒）、箭头/直线/涂抹模式马赛克/
+// 涂抹模式橡皮擦 2（起点/终点）、序号 3（圆心/嘴尖/对面中点）、文本/曲线 0（无，
+// 只能整体拖动）。截图窗口与钉图窗口共用。
+std::vector<dui::Vec2> ShapeDraggersDip(const Shape& sh, const ShapeView& view);
+
+// 是不是走"包围盒 8 夹点缩放"的形状（其余形状按锚点直接拖拽）。
+// 马赛克/橡皮擦的矩形模式（filled = true）与矩形同款：8 夹点缩放；
+// 涂抹模式（filled = false）走 2 个笔画端点夹点。
+inline bool BoxResizeShape(const Shape& sh) {
+    return sh.tool == Tool::Rect || sh.tool == Tool::Ellipse ||
+           ((sh.tool == Tool::Mosaic || sh.tool == Tool::Eraser) && sh.filled);
+}
+
+// 自由路径端点拖拽（线条 / 涂抹笔画共用）：
+//   默认 → 把鼠标轨迹接在路径的一端（尾端后接 / 首端前插），等于在这条自由路径
+//     的一端继续画自由路径；
+//   按住 Shift → 端点直接跟到鼠标（那一段是直线），丢弃已累积轨迹。
+// backup = 按下时的形状快照（路径/端点都从它起算）；trail = 跨移动事件累积的轨迹；
+// px/py = 鼠标图像坐标（相对底图左上角）。同时同步 x0/y0/x1/y1 端点字段。
+void AppendExtendTrail(std::vector<dui::Vec2>& trail, dui::Vec2 p, dui::Vec2 anchor);
+void ExtendFreePath(Shape& sh, const Shape& backup, std::vector<dui::Vec2>& trail,
+                    bool first, float px, float py, bool shift);
+
+// 拖拽非包围盒形状的锚点夹点（handle = ShapeDraggersDip 的下标 0/1/2）：
+// 按形状类型把夹点拖到鼠标位置 pPx（形状图像像素）—— 箭头改起/终点、自由路径
+// 续画、序号挪圆心/转向/改半径。返回 true 表示形状已更新。截图窗口与钉图窗口共用。
+bool DragShapeAnchor(Shape& sh, const Shape& backup, int handle, dui::Vec2 pPx,
+                     std::vector<dui::Vec2>& trail, bool shift);
 inline bool IsTwoPointTool(Tool t) {
     return t == Tool::Rect || t == Tool::Ellipse || t == Tool::Arrow ||
            t == Tool::Line || t == Tool::Mosaic || t == Tool::Eraser;

@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <format>
 #include <memory>
 #include <optional>
 #include <span>

@@ -146,12 +146,8 @@ private:
 
     void ClearShapeSelection();
     void UpdateShapeOverlay();
-    // 形状夹点（客户区 DIP）：数量/位置对齐目标项目各 Shape::draggers ——
-    // 矩形/椭圆 8（包围盒）、箭头/直线/马赛克/橡皮 2（起点/终点）、序号 1（圆心）、
-    // 文本/画笔 0（无，只能拖动）。
-    std::vector<dui::Vec2> ShapeDraggersDip(const sc::Shape& sh, float scale) const;
-    // 是不是走"包围盒 8 夹点等比缩放"的形状（其余形状按锚点直接拖拽）。
-    bool BoxResizeShape(const sc::Shape& sh) const;
+    // 形状图像像素 ↔ 客户区 DIP 换算（原点 = 选区左上角 selDip_，比例 = 1/scale）。
+    sc::ShapeView ShapeXform() const;
     void UpdateCursor(dui::Vec2 posDip);
     int HitShape(dui::Vec2 posDip) const;
     int HitShapePath(dui::Vec2 posDip) const;
@@ -164,17 +160,8 @@ private:
     void AdjustShapeSize(int idx, int dir);
     void DeleteSelectedShape();
     void CommitShapeEdit();
-    // 往"端点延伸轨迹"里追加一点：与上一个点（首个点与锚点）距离不足 1 图像
-    // 像素的抖动丢掉 —— 鼠标事件比像素密，不滤会让路径堆满重合点。
-    void AppendExtendTrail(dui::Vec2 p, dui::Vec2 anchor);
-    // 自由路径端点拖拽（线条 / 涂抹笔画共用）：
-    //   默认 → 把鼠标轨迹接在路径的一端（尾端后接 / 首端前插），等于在这条
-    //     自由路径的一端继续画自由路径；
-    //   按住 Shift → 端点直接跟到鼠标（那一段是直线）。
-    // px/py 为鼠标的图像坐标（相对选区左上角）；同时同步 x0/y0/x1/y1 端点字段。
-    void ExtendFreePath(sc::Shape& sh, bool first, float px, float py);
-
     void CopyColor(bool hex, bool rgb, bool cmyk);
+    void CopyMousePos();
     dui::Vec2 CursorImagePt() const;
     // 取景窗显示/隐藏时切换主窗口的"防截屏"亲和性：显示期间允许屏幕捕获
     // （PrintScreen 等能拍到取景窗），隐藏或结束框选后恢复排除。

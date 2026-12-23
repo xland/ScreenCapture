@@ -97,6 +97,6 @@ bool EditorDoc::ComposeForExport(dui::Window& win, uint32_t baseTexId,
     if (!ok) return false;
     work.w = base.w;
     work.h = base.h;
-    work.px = std::move(bmp.pixels);
+    work.px = std::make_shared<std::vector<uint8_t>>(std::move(bmp.pixels));
     return true;
 }
