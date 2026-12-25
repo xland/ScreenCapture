@@ -16,10 +16,8 @@ bool RegisterCustomPrograms(dui::String& error);
 // 给已 AddWindow 的窗口启用三套程序并预热（每个窗口各调一次）。
 bool EnableCustomPrograms(dui::Window& window, dui::String& error);
 
-// 单独启用/查询某一套程序（测试用）。
-dui::graphics::ProgramId ImageProgram();
+// 马赛克程序 id（ShapeRenderer 直接 AddProgram 发射马赛克指令用）。
 dui::graphics::ProgramId MosaicProgram();
-dui::graphics::ProgramId PolyProgram();
 // 自由路径描边（整条路径一次混合：半透明不会被逐段叠加吃满）。
 dui::graphics::ProgramId StrokeProgram();
 

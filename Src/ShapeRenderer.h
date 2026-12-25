@@ -27,8 +27,9 @@ struct BaseImageFit {
 // contentDip = 图像元素的内容盒（客户区绝对 DIP）；imgW/imgH = 底图像素尺寸。
 BaseImageFit FitBaseImage(const dui::Rect& contentDip, int imgW, int imgH, float dpiScale);
 
-// 马赛克采样纹理：某条马赛克形状下方的合成图（底图 + 其下已绘元素）。
-// texId == 0 表示无覆盖（用 ctx 的默认采样纹理）。
+// 马赛克采样纹理：某条马赛克的下垫图（底图 + 其下已绘元素）。
+// texId == 0 表示无覆盖（用 ctx 的默认采样纹理）。画布只覆盖该马赛克的
+// 采样需求区域（bbox 外扩，对齐块网格），originPx = 选区原点在画布里的位置。
 struct MosaicSampleTex {
     uint32_t texId = 0;
     int w = 0, h = 0;
@@ -58,12 +59,17 @@ struct ShapeRenderCtx {
     int skipIndex = -1;
     // 马赛克采样覆盖：某条马赛克下方还有已绘元素（文本 / 矩形 / 椭圆等）时，
     // 用"底图 + 其下元素"的合成纹理代替 srcTexId 参与块平均采样。
-    // mosaicSamples 与 shapes 同下标（nullptr = 全部用默认采样纹理）；
-    // draftMosaicSample 是草稿马赛克的覆盖（草稿恒在全部已提交形状之上）。
+    // mosaicSamples 与 shapes 同下标（nullptr = 全部用默认采样纹理）。
     const std::vector<MosaicSampleTex>* mosaicSamples = nullptr;
-    MosaicSampleTex draftMosaicSample{};
     // 只绘制前 shapeCount 个形状（合成马赛克下垫图时取前缀；默认全画）
     size_t shapeCount = static_cast<size_t>(-1);
+    // 手势预览（粉色轮廓，仅马赛克 / 橡皮擦生效）：
+    //   preview = 草稿（正在画的）画粉色轮廓；
+    //   previewIndex = 正被拖拽 / 缩放的已提交形状下标（-1 = 无）也画粉色轮廓
+    //   （拖拽会把它移出其下垫画布的覆盖域，真实渲染会重新引入选区外块色问题）。
+    // 其余已提交形状始终真实渲染 —— 画橡皮擦草稿时已有马赛克不该跟着变粉。
+    bool preview = false;
+    int previewIndex = -1;
 };
 
 // 把形状翻译成 DUI 绘制指令，画进 p。
@@ -72,26 +78,23 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
                 const Shape* draft, const ShapeRenderCtx& ctx);
 
 // 马赛克下垫图（采样纹理）：底图 + 该马赛克之前的所有形状，按选区图像像素
-// 1:1 离屏合成并登记为纹理。
+// 1:1 离屏合成并登记为纹理。画布只覆盖该马赛克的采样需求区域（bbox 外扩、
+// 对齐块网格），并裁剪到默认采样纹理坐标域内 —— 选区外仍有真实图像可采。
 struct MosaicUnderlaySet {
     std::vector<MosaicSampleTex> samples;   // 与 shapes 同下标；非马赛克项 texId = 0
-    MosaicSampleTex draftSample{};          // 草稿马赛克的采样纹理
     std::vector<std::shared_ptr<dui::graphics::ImageTexture>> keepAlive;  // 纹理保活
 };
 
-// 为 shapes 中每条马赛克形状、以及可选的草稿马赛克，生成下垫采样纹理。
-// baseTexId = 选区底图纹理（baseW×baseH）；def* = 默认采样纹理（主窗口 = 整屏截图，
-// 钉窗 = 选区图），供橡皮擦与无覆盖的马赛克使用。
-void BuildMosaicUnderlays(dui::Window& win, uint32_t baseTexId, int baseW, int baseH,
-                          uint32_t defTexId, int defW, int defH, dui::Vec2 defOrigin,
-                          const std::vector<Shape>& shapes, const Shape* draft,
+// 为 shapes 中每条马赛克形状生成下垫采样纹理。def* = 默认采样纹理
+// （主窗口 = 整屏截图，钉窗 = 选区图），是下垫画布的底图来源（保证选区外
+// 块色真实），也供橡皮擦与无覆盖的马赛克使用；defOrigin = 选区左上角在其
+// 中的像素位置。
+void BuildMosaicUnderlays(dui::Window& win, uint32_t defTexId, int defW, int defH,
+                          dui::Vec2 defOrigin, const std::vector<Shape>& shapes,
                           MosaicUnderlaySet& out);
 
-// 下垫图缓存键：形状列表 / 底图纹理 / 默认采样上下文 / 草稿是否为马赛克，
-// 任一变化都需要重建下垫图。
+// 下垫图缓存键：形状列表 / 默认采样纹理与原点，任一变化都需要重建下垫图。
 uint64_t MosaicUnderlayHash(const std::vector<Shape>& shapes,
-                            uint32_t baseTexId, int baseW, int baseH,
-                            uint32_t defTexId, int defW, int defH, dui::Vec2 defOrigin,
-                            bool draftIsMosaic);
+                            uint32_t defTexId, int defW, int defH, dui::Vec2 defOrigin);
 
 }  // namespace sc

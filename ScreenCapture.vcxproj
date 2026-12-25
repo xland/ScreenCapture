@@ -85,6 +85,7 @@
     <ClInclude Include="Src\Shape.h" />
     <ClInclude Include="Src\ShapeRenderer.h" />
     <ClInclude Include="Src\ShapeLayer.h" />
+    <ClInclude Include="Src\ShapeEditor.h" />
     <ClInclude Include="Src\Overlay.h" />
     <ClInclude Include="Src\Toolbar.h" />
     <ClInclude Include="Src\Picker.h" />
@@ -102,6 +103,7 @@
     <ClCompile Include="Src\Shape.cpp" />
     <ClCompile Include="Src\ShapeRenderer.cpp" />
     <ClCompile Include="Src\ShapeLayer.cpp" />
+    <ClCompile Include="Src\ShapeEditor.cpp" />
     <ClCompile Include="Src\Overlay.cpp" />
     <ClCompile Include="Src\Toolbar.cpp" />
     <ClCompile Include="Src\Picker.cpp" />

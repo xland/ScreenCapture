@@ -1,7 +1,7 @@
 // ShapeLayer — 形状层：盖在底图之上，用 GPU 画矢量标记。
 //
 // 底图元素只显示未标记的原图；本层负责所有标记（矩形 / 椭圆 / 直线 / 箭头 /
-// 曲线 / 标号 / 文本 / 马赛克 / 橡皮擦），草稿形状（正在拖拽的）也由本层画。
+// 标号 / 文本 / 马赛克 / 橡皮擦），草稿形状（正在拖拽的）也由本层画。
 #pragma once
 #include "pch.h"
 #include "EditorDoc.h"
@@ -31,6 +31,11 @@ public:
         underlays_ = std::move(under);
         InvalidatePaint();
     }
+    // 手势预览：马赛克 / 橡皮擦画半透明粉色轮廓，不画真实效果。
+    //   preview = 草稿（正在画的）粉色；previewIndex = 被拖拽的已提交形状粉色。
+    // 两者互不影响其余形状的真实渲染。
+    void SetPreview(bool on) { preview_ = on; InvalidatePaint(); }
+    void SetPreviewIndex(int idx) { previewIndex_ = idx; InvalidatePaint(); }
 
 protected:
     void OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx, float scale) override;
@@ -44,5 +49,7 @@ private:
     dui::Vec2 srcOriginPx_{};      // 选区左上角在 texId_ 里的像素位置
     dui::Vec2 originPx_{};
     float pxPerImagePx_ = 1.f;
+    bool preview_ = false;         // 手势预览：草稿马赛克 / 橡皮擦画粉色轮廓
+    int previewIndex_ = -1;        // 手势预览：被拖拽形状的下标（-1 = 无）
     sc::MosaicUnderlaySet underlays_;
 };

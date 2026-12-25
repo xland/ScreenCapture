@@ -11,6 +11,11 @@ namespace sc {
 
 enum class ImageFormat { Png, Jpeg, Bmp };
 
+// 按路径扩展名推断编码格式：.jpg / .jpeg → Jpeg，.bmp → Bmp，其余（含无扩展名、
+// 未知扩展名）一律 Png。只认**最后一段路径**里的最后一个 '.'（目录名里的点不算），
+// 大小写不敏感。保存对话框返回值与 --path 共用这一个判定。
+ImageFormat FormatFromPath(const std::wstring& path);
+
 struct Raster {
     int w = 0;
     int h = 0;
@@ -20,9 +25,6 @@ struct Raster {
 
     uint8_t* data() noexcept { return px ? px->data() : nullptr; }
     const uint8_t* data() const noexcept { return px ? px->data() : nullptr; }
-    size_t bytes() const noexcept { return px ? px->size() : 0; }
-    std::vector<uint8_t>& Pixels() noexcept { return *px; }
-    const std::vector<uint8_t>& Pixels() const noexcept { return *px; }
 
     bool empty() const noexcept { return w <= 0 || h <= 0 || !px || px->empty(); }
 
@@ -36,8 +38,7 @@ struct Raster {
     // 不再复制整块位图。
     void Assign(const Raster& src);
 
-    // 取像素（越界返回透明黑）。坐标为客户区物理像素（相对本图左上角）。
-    uint32_t GetPixel(int x, int y) const noexcept;  // 0xAABBGGRR 语义同 dui::Color
+    // 取像素（越界返回 0）：BGRA8 重排成 (r, g, b) 三元组（丢弃 alpha）。
     std::tuple<int, int, int> GetRGB(int x, int y) const noexcept;
 
     // 导出文件 / 剪贴板。

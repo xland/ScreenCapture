@@ -5,6 +5,7 @@
 #include "EditorDoc.h"
 #include "BitmapImage.h"
 #include "ShapeLayer.h"
+#include "ShapeEditor.h"
 #include "Overlay.h"
 #include "Toolbar.h"
 #include "Picker.h"
@@ -17,30 +18,9 @@ public:
     std::function<void(EditorDoc&&, dui::Rect selScreenPx)> onPin;
     std::function<void()> onExit;
 
-    dui::Rect VirtualBounds() const noexcept { return virtual_; }
-
-    // 自动化端到端测试钩子（无头复现用）：按真实交互时序把窗口推进到"文本编辑中"
-    // —— 框选 → 完成选区（进 Marking、出工具栏）→ 选文本工具 → 选区内点击落框
-    // → typeText=true 时再打字（WM_CHAR 同路径）。返回编辑器；nullptr = 未能创建。
-    // typeText=false 停在"空框已落"——调用方先渲染真实帧再打字（复刻真实时序：
-    // 落框与首字符之间必然隔了若干帧）。
-    dui::Element* DriveTextTestForAutomation(bool typeText = true);
-    // 自动化测试钩子（再编辑路径）：提交当前编辑器里的文字（画布重新画出文本），
-    // 再对刚提交的文本形状以"再编辑"模式重开编辑器（StartTextInput(existing)），
-    // 验证编辑期间画布文本被擦除（skipIndex）。返回编辑器；nullptr = 未能创建。
-    dui::Element* DriveReeditTestForAutomation();
-    // 自动化测试钩子（自由路径端点延伸）：按真实交互时序走一遍 ——
-    // 框选 → 选线条工具 → 画一条自由路径 → 悬停到路径端点 → 在端点夹点按下
-    // → 拖两段 → 抬起。shift = true 时拖拽期间按住 Shift；fromHead = true 拖首端。
-    // 返回被延伸的形状索引；-1 = 流程没走到。
-    int DrivePathExtendTestForAutomation(bool shift, bool fromHead = false);
-    // 自动化配套：当前形状列表（断言用）。
-    std::vector<sc::Shape> DebugShapesForAutomation() const { return doc_.shapes; }
-    // 自动化配套：当前文本编辑器（编辑期非空）
-    dui::Element* DebugEditorForAutomation() const noexcept { return textEditor_; }
-
 protected:
     void OnCreate() override;
+    void OnDpiChanged(const dui::DpiChanged&) override;
     bool OnClosing() override;
 
 private:
@@ -67,15 +47,9 @@ private:
     Picker* picker_ = nullptr;      // 取景放大镜：框选阶段跟随鼠标（窗口内元素，非独立窗口）
     MainToolbar* toolbar_ = nullptr;
     SubToolbar* subToolbar_ = nullptr;
-    // 文本/序号编辑器：按需创建（StartTextInput）、用完销毁（CommitTextInput）。
-    // 文本 = 多行 TextArea（回车换行，失焦/Esc 提交）；序号 = 单行 TextBox（回车提交）。
-    // 平时为空 —— 不再像旧版那样常驻复用，规避显隐通道与旧状态残留问题。
-    dui::Element* textEditor_ = nullptr;
-    std::function<dui::String()> textReader_;  // 编辑器读文字闭包（提交前摘除防悬空）
-    ULONGLONG textCommitTick_ = 0;   // 上次提交时刻：结束编辑的那次点击只收尾，不再触发新交互
-    dui::Vec2 textPosImg_{};
-    bool editingText_ = false;
-    int editingShape_ = -1;         // >=0 表示文本/标号再编辑，而非新建
+    // 文本/序号编辑状态（按需创建编辑器、用完销毁）：文本 = 多行 TextArea（回车换行，
+    // 失焦/Esc 提交），序号 = 单行 TextBox（回车提交）。逻辑在 sc::TextEditState。
+    sc::TextEditState text_;
 
     bool selecting_ = false;
     dui::Vec2 anchorDip{}, curDip{};
@@ -96,36 +70,33 @@ private:
     dui::Vec2 downLocal{};
     dui::Rect downSelDip{};
 
-    // 已绘制元素：选中 / 拖动 / 缩放。
-    int selectedShape_ = -1;
-    bool movingShape_ = false;
-    bool resizingShape_ = false;
-    int shapeDragHandle_ = -1;
-    bool shapeChanged_ = false;
-    dui::Vec2 shapeDownLocal{};
-    dui::Rect shapeDownBounds{};
-    sc::Shape shapeBackup_;
-    ULONGLONG lastShapeDownTick_ = 0;
-    int lastShapeDownIdx_ = -1;
-    // 自由路径端点拖拽时累积的鼠标轨迹（图像像素）：默认把轨迹接在路径的一端
-    // 继续长（等于在这条路径的一端接着画自由路径）；按住 Shift 则端点直接跟到
-    // 鼠标（那一段是直线），此时轨迹丢弃。
-    std::vector<dui::Vec2> extendTrail_;
+    // 已绘制元素：选中 / 拖动 / 缩放 / 悬停（sc::ShapeDragState，两个窗口共用）。
+    sc::ShapeDragState drag_;
 
     sc::Tool tool_ = sc::Tool::None;
     bool drawing_ = false;
     sc::Shape draft_;
-    int hoverShape_ = -1;   // 工具激活时悬停命中的已绘元素（路径带判定，原项目 shapeHover）
 
     void GrabScreen();
     void RefreshBase();        // 底图变了：重新上传原图（拖动标记时不走这里）
+    // 形状层采样纹理（整屏截图）：原点 = 形状坐标系原点（SelOriginPx），值没变不重复下发。
+    void SyncShapeSourceTexture();
     void RefreshShapes();      // 标记变了：只让形状层重绘（GPU）
-    // 马赛克下垫采样纹理（底图 + 该马赛克下方已绘元素）按需重建：
-    // 形状 / 底图 / 默认采样上下文变化才做离屏合成，其余（如草稿路径移动）跳过。
-    void RebuildMosaicUnderlaysIfNeeded();
-    uint64_t mosaicUnderlayKey_ = 0;
-    bool mosaicUnderlayKeyValid_ = false;
+    // 马赛克下垫采样纹理（底图 + 该马赛克下方已绘元素）按需重建：形状 / 底图 /
+    // 默认采样上下文变化才做离屏合成，其余（如草稿路径移动）跳过。
+    sc::MosaicUnderlayCache mosaicUnderlays_;
+    // 马赛克/橡皮擦手势中（画草稿 / 拖拽已有元素）：形状层画粉色预览、
+    // 下垫图跳过重建，手势结束的第一次 RefreshShapes 一次性重建。
+    bool previewShapes_ = false;
     void PreviewSelectionCrop();
+    // LayoutLayers 里 overlay_ / shapeOverlay_ 的整客户区样式缓存（只随客户区 DIP
+    // 尺寸变；拖选区时不变，跳过每帧 SetStyle）。
+    dui::Vec2 layersClientDip_{};
+    bool layersStyleValid_ = false;
+    // 形状层采样纹理：上次下发的 shot_ 纹理 id 与原点（整屏截图坐标）。
+    uint32_t srcTexId_ = 0;
+    dui::Vec2 srcTexOriginPx_{};
+    bool srcTexOriginValid_ = false;
     void ApplyDoc();
     void LayoutLayers();
     dui::Rect SelPx() const;
@@ -135,27 +106,46 @@ private:
     // 形状坐标锚在**屏幕绝对位置**上：形状坐标 = 选区图像坐标，选区一变就把
     // 形状按 (旧选区原点 - 新选区原点) 平移，屏幕位置保持不动（马赛克路径
     // 不会跟着选区跑）。shapeAnchorPx_ = 当前形状坐标所对应的选区（客户区 px）。
+    // 拖选区期间不逐帧平移形状，只记累计偏移（ShapeShiftPx），松手一次应用。
     void RebaseShapesToSelection(const dui::Rect& newSelPx);
+    // 拖选区期间的累计偏移（客户区物理像素）= shapeAnchorPx_ - SelPx()：
+    // 形状坐标尚未平移，显示/命中换算时整体加回它，形状屏幕位置不动。
+    dui::Vec2 ShapeShiftPx() const;
     void UpdateSelDip();
     void FinishSelection();
     void ShowToolbar();
+    // 拖拽选区开始：隐藏主/子工具栏并复位工具，抬起由 ShowToolbar 只请回主工具栏。
+    void HideToolbarForSelDrag();
+    // LayoutToolbar 的缓存（拖选区时每帧调用，但输入只随 DPI / 当前工具 / 窗口矩形
+    // 变化）：工具栏测量按 (缩放, 当前工具) 缓存，工作区按 (缩放, 窗口物理矩形) 缓存；
+    // DPI 变化时由 OnDpiChanged 失效。
+    dui::Vec2 tbMsz_{};
+    dui::Vec2 tbSsz_{};
+    bool tbMeasureValid_ = false;
+    float tbMeasureScale_ = 0.f;
+    sc::Tool tbMeasureTool_ = sc::Tool::None;
+    dui::Rect tbWaDip_{};
+    bool tbWaValid_ = false;
+    float tbWaScale_ = 0.f;
+    dui::Rect tbWaWinPx_{};
+    // 上次下发给工具栏的位置：值没变就不重复 SetPlace/SetAnchor（每次都会标脏布局）。
+    dui::Vec2 tbPlaceDip_{};
+    bool tbPlaceValid_ = false;
+    dui::Vec2 subAnchorDip_{};
+    bool subAnchorValid_ = false;
+    void EnsureToolbarLayoutInputs(float s);
     void LayoutToolbar();
-    void ApplyToolStyle(sc::Shape& shape) const;
-    // 当前工具是不是"涂抹笔画"（马赛克 / 橡皮擦，且工具栏开关未开矩形模式）
-    bool StrokeMode() const;
+    // 子工具栏当前样式（无子工具栏时 nullptr）。Style() 按值返回，这里落一份缓存
+    // 再给指针 —— 公共层（sc::ApplyToolStyle / sc::StartTextEdit）统一收指针。
+    const ToolStyle* ToolStyleOrNull() const;
+    mutable ToolStyle styleCache_{};
 
     void ClearShapeSelection();
     void UpdateShapeOverlay();
     // 形状图像像素 ↔ 客户区 DIP 换算（原点 = 选区左上角 selDip_，比例 = 1/scale）。
     sc::ShapeView ShapeXform() const;
     void UpdateCursor(dui::Vec2 posDip);
-    int HitShape(dui::Vec2 posDip) const;
-    int HitShapePath(dui::Vec2 posDip) const;
-    int HitShapeHover(dui::Vec2 posDip) const;
     int HitSelBorder(dui::Vec2 posDip, float tol) const;
-    // 已提交文本命中（文本工具激活时用，原项目 ShapeText::mouseMove 分区语义）：
-    // 返回形状索引，-1 = 未命中；onBorder = 压在包围盒边缘带（拖动移动）而非框内（再编辑）。
-    int HitTextShape(dui::Vec2 posDip, bool& onBorder) const;
     void UpdateHover(dui::Vec2 posDip);
     void AdjustShapeSize(int idx, int dir);
     void DeleteSelectedShape();
@@ -163,10 +153,6 @@ private:
     void CopyColor(bool hex, bool rgb, bool cmyk);
     void CopyMousePos();
     dui::Vec2 CursorImagePt() const;
-    // 取景窗显示/隐藏时切换主窗口的"防截屏"亲和性：显示期间允许屏幕捕获
-    // （PrintScreen 等能拍到取景窗），隐藏或结束框选后恢复排除。
-    void SetPickerCaptureVisible(bool visible);
-    bool pickerCaptureVisible_ = false;
 
     void OnCanvasDown(dui::PointerEvent&);
     void OnCanvasMove(dui::PointerEvent&);
@@ -186,5 +172,6 @@ private:
     // 编辑中压在多行编辑框边缘带（Tunnel 相位，抢在 TextBox 光标定位之前）：
     // 提交当前编辑（文字画回画布）并转入拖动移动 —— 原项目 ShapeText::mouseDown
     // hoverDraggerIndex==8 的语义。框内按下不进本逻辑，照常编辑文本。
-    void OnTextEditorDown(dui::PointerEvent& e);
+    // 返回 true = 已消费（sc::TextEditorEdgeDown 命中）。
+    bool OnTextEditorDown(dui::PointerEvent& e);
 };

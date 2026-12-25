@@ -1,18 +1,12 @@
 #include "winres.h"
 #include "Resource.h"
 
-// 应用图标：作为 exe 文件图标（首个 RT_GROUP_ICON），运行时也被钉图窗口
-// 通过 WM_SETICON 设为任务栏 / Alt-Tab 图标。
 IDI_APP_ICON ICON "logo.ico"
-
-// 图标字体（来自目标项目 ScreenCapture 的 iconfont.ttf，族名 "icon"）。
-// 以 RCDATA 嵌入 exe，运行时由 dui::LoadFontFamilyFromResource(L"IDR_FONT")
-// 从内存装入 DirectWrite，取回族名后交给 dui::Icon::SetGlyph 渲染 PUA 码位。
 IDR_FONT RCDATA "iconfont.ttf"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1, 0, 0, 0
-PRODUCTVERSION 1, 0, 0, 0
+FILEVERSION 2, 6, 0, 0
+PRODUCTVERSION 2, 6, 0, 0
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
     FILEFLAGS 0x1L
@@ -29,11 +23,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "LiuXiaolun"
             VALUE "FileDescription", "ScreenCapture"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "2.6.0.0"
             VALUE "InternalName", "ScreenCapture.exe"
             VALUE "OriginalFilename", "ScreenCapture.exe"
             VALUE "ProductName", "ScreenCapture"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "2.6.0.0"
         END
     END
     BLOCK "VarFileInfo"

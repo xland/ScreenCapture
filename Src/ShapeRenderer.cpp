@@ -11,6 +11,29 @@ dui::Color WithAlpha(dui::Color c, uint8_t a) {
     return (c & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24);
 }
 
+// 发一条马赛克指令（DUI 不再提供 AddMosaicQuad / PaintOp::Mosaic）。
+// 指令 p[] 布局与 sc::EmitMosaic 逐字段对应：
+//   p[0..3] 目标矩形 DIP x/y/w/h（剔除用）   p[4..7] 源区域 uv x/y/w/h
+//   p[8..9] 块尺寸（uv）                     p[10..13] 胶囊遮罩 a/b（绝对 DIP）
+//   p[14]   胶囊半径（DIP，<= 0 无遮罩）
+// 前提：本工程从不调 Painter::SetOrigin，故遮罩用绝对 DIP（与旧 AddMosaicQuad
+// 内部减 originDipX_ 的结果逐像素等价）。若将来设了 origin，遮罩需自行相对化。
+void AddMosaicCommand(dui::graphics::Painter& p, uint32_t srcTexId,
+                      const dui::Rect& targetDip, const dui::Rect& srcUv,
+                      float blockU, float blockV,
+                      const dui::graphics::CapsuleMask& mask) {
+    dui::graphics::PaintCommand& cmd =
+        p.AddProgram(MosaicProgram(), srcTexId, 0xFFFFFFFFu);
+    cmd.p[0] = targetDip.x; cmd.p[1] = targetDip.y;
+    cmd.p[2] = targetDip.w; cmd.p[3] = targetDip.h;
+    cmd.p[4] = srcUv.x; cmd.p[5] = srcUv.y;
+    cmd.p[6] = srcUv.w; cmd.p[7] = srcUv.h;
+    cmd.p[8] = blockU; cmd.p[9] = blockV;
+    cmd.p[10] = mask.a.x; cmd.p[11] = mask.a.y;
+    cmd.p[12] = mask.b.x; cmd.p[13] = mask.b.y;
+    cmd.p[14] = mask.r;
+}
+
 }  // namespace
 
 BaseImageFit FitBaseImage(const dui::Rect& contentDip, int imgW, int imgH, float dpiScale) {
@@ -85,7 +108,7 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
                                                   { toDipX(b.x), toDipY(b.y) },
                                                   toDipLen(radius) };
             if (mosaic) {
-                p.AddMosaicQuad(sc.srcTexId, target, uv, blockU, blockV, 0xFFFFFFFFu, ds, mask);
+                AddMosaicCommand(p, sc.srcTexId, target, uv, blockU, blockV, mask);
             } else {
                 p.AddImageQuad(sc.srcTexId, target, 0xFFFFFFFFu, ds, uv, mask);
             }
@@ -145,6 +168,24 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
         cmd.p[10] = static_cast<float>(n);      // 路径纹理宽度（点数）
     };
 
+    // 手势预览（马赛克 / 橡皮擦共用）的粉色与矩形填充：半透明粉一眼可辨，
+    // 且不会被误认为任何一种已提交形状的颜色。
+    constexpr dui::Color kGestureColor = 0x66FF69B4;   // 粉 40%（alpha 预乘前的 straight 值）
+
+    // 预览态的矩形轮廓：半透明粉填充（圆角 0，与提交态的直角块一致）。
+    auto FillGestureRect = [&](const Shape& sh,
+                               const auto& physX, const auto& physY,
+                               const auto& toDipLen, float ds) {
+        const float x0 = float(std::min(sh.x0, sh.x1));
+        const float x1 = float(std::max(sh.x0, sh.x1));
+        const float y0 = float(std::min(sh.y0, sh.y1));
+        const float y1 = float(std::max(sh.y0, sh.y1));
+        const float bw = x1 - x0, bh = y1 - y0;
+        if (bw <= 0.f || bh <= 0.f) return;
+        const dui::Rect r{ physX(x0) / ds, physY(y0) / ds, toDipLen(bw), toDipLen(bh) };
+        p.FillRoundedRect(r, 0.f, kGestureColor, 1.f, ds);
+    };
+
     const auto emit = [&](const Shape& sh, const ShapeRenderCtx& sc) {
         switch (sh.tool) {
         case Tool::Rect: {
@@ -180,7 +221,8 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
             if (length < 1.f) break;      // 原项目：太短时路径退化成单点，不画
             const float ux = ddx / length, uy = ddy / length;
             const float vx = -uy, vy = ux;
-            // arrowSize = 滑块值 × 4（滑块值已是物理像素，与原项目 getSliderVal 同口径）。
+            // arrowSize = sh.width × 4。sh.width 是**图像像素**（滑块逻辑值经
+            // ToolValuePx 乘 DPI 缩放得到），下面再经 toDipLen 换算成 DIP。
             const float arrowSize = 4.f * float(sh.width);
             const float v1 = arrowSize * 0.25f;       // 箭杆半宽
             const float v2 = arrowSize * 2.f / 3.f;   // 箭头半宽
@@ -232,15 +274,6 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
             }
             break;
         }
-        case Tool::Curve: {
-            if (sh.pts.size() < 2) break;
-            for (size_t i = 1; i < sh.pts.size(); ++i) {
-                p.StrokeLine({ toDipX(sh.pts[i - 1].x), toDipY(sh.pts[i - 1].y) },
-                             { toDipX(sh.pts[i].x), toDipY(sh.pts[i].y) }, sh.color,
-                             toDipLen(float(sh.width)), ds);
-            }
-            break;
-        }
         case Tool::Number: {
             const float cx = float(sh.x0), cy = float(sh.y0);
             const int radius = std::max(8, sh.width);
@@ -249,7 +282,6 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
             // 拆成基本图元画：
             //   填充 = 整圆 + 嘴三角（并集 = 目标项目的闭合填充区域）；
             //   描边 = 圆弧折线（10° 一步，胶囊端帽相接无缝）+ 两条嘴边线。
-            constexpr float kPi = 3.14159265358979323846f;
             constexpr float kDeg = kPi / 180.f;
             const float rad = sh.angleDeg * kDeg;
             const float r = float(radius);
@@ -312,10 +344,23 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
             break;
         }
         case Tool::Mosaic: {
+            // 手势预览（新建草稿 / 拖拽移动缩放）：画半透明粉色轮廓代替真实
+            // 马赛克 —— 省掉下垫采样纹理重建（拖拽热路径），轮廓对影响范围
+            // 的反馈也更清楚。松手后窗口层清 preview 再渲染真实效果。
+            // 注意读参数 sc（逐形状上下文副本），不是外层 c：粉色只作用于
+            // 草稿本身 / previewIndex 指定的那条，其余已提交形状保持真实渲染。
+            if (sc.preview) {
+                if (sc::IsStrokeShape(sh)) {
+                    emitFreePath(sh.pts, float(std::max(1, sh.width)), kGestureColor);
+                    break;
+                }
+                FillGestureRect(sh, physX, physY, toDipLen, ds);
+                break;
+            }
             if (sc.srcTexId == 0 || sc.srcTexW <= 0 || sc.srcTexH <= 0) break;
             // 色块边长：固定 16px（不随笔刷变化）—— 带内能排多列小方块，
             // 块跨过多行文字，避免水平行被平均成横向条纹。
-            const int blockPx = sc::MosaicBlockSize(sh.width);
+            const int blockPx = sc::kMosaicBlockPx;
             // 块网格对齐到**采样纹理**的像素网格（主窗口 = 整屏），选区内外的
             // 方格是同一套网格，不会出现错位。
             const float blockU = float(blockPx) / float(sc.srcTexW);
@@ -336,10 +381,20 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
             const dui::Rect uv{ sx0 / float(sc.srcTexW), sy0 / float(sc.srcTexH),
                                 bw / float(sc.srcTexW), bh / float(sc.srcTexH) };
             const dui::Rect target{ toDipX(x0), toDipY(y0), toDipLen(bw), toDipLen(bh) };
-            p.AddMosaicQuad(sc.srcTexId, target, uv, blockU, blockV, 0xFFFFFFFFu, ds);
+            AddMosaicCommand(p, sc.srcTexId, target, uv, blockU, blockV, {});
             break;
         }
         case Tool::Eraser: {
+            // 手势预览：与马赛克同一份粉色轮廓（涂抹 = 描边、矩形 = 半透明填充）。
+            // 同样读参数 sc 而不是外层 c（见 Mosaic 分支注释）。
+            if (sc.preview) {
+                if (sc::IsStrokeShape(sh)) {
+                    emitFreePath(sh.pts, float(std::max(1, sh.width)), kGestureColor);
+                    break;
+                }
+                FillGestureRect(sh, physX, physY, toDipLen, ds);
+                break;
+            }
             if (sc.srcTexId == 0 || sc.srcTexW <= 0 || sc.srcTexH <= 0) break;
             if (sc::IsStrokeShape(sh)) {
                 // 涂抹模式：沿鼠标经过的路径擦（把底图贴回）
@@ -371,6 +426,9 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
     for (size_t i = 0; i < limit; ++i) {
         if (static_cast<int>(i) == c.skipIndex) continue;   // 编辑中的文本由编辑器呈现
         ShapeRenderCtx sc = c;
+        // 粉色手势预览只作用于被拖拽的那一条；其余已提交形状保持真实渲染
+        // （画新草稿 / 拖别的形状时，已有马赛克的采样纹理仍然有效）。
+        sc.preview = (static_cast<int>(i) == c.previewIndex);
         if (shapes[i].tool == Tool::Mosaic && c.mosaicSamples != nullptr &&
             i < c.mosaicSamples->size() && (*c.mosaicSamples)[i].texId != 0) {
             const MosaicSampleTex& m = (*c.mosaicSamples)[i];
@@ -382,14 +440,7 @@ void EmitShapes(dui::graphics::Painter& p, const std::vector<Shape>& shapes,
         emit(shapes[i], sc);
     }
     if (draft != nullptr) {
-        ShapeRenderCtx sc = c;
-        if (draft->tool == Tool::Mosaic && c.draftMosaicSample.texId != 0) {
-            sc.srcTexId = c.draftMosaicSample.texId;
-            sc.srcTexW = c.draftMosaicSample.w;
-            sc.srcTexH = c.draftMosaicSample.h;
-            sc.srcOriginPx = c.draftMosaicSample.originPx;
-        }
-        emit(*draft, sc);
+        emit(*draft, c);
     }
 }
 
@@ -424,48 +475,74 @@ void HashShape(ShapeHash& hh, const Shape& s) {
 }  // namespace
 
 uint64_t MosaicUnderlayHash(const std::vector<Shape>& shapes,
-                            uint32_t baseTexId, int baseW, int baseH,
-                            uint32_t defTexId, int defW, int defH, dui::Vec2 defOrigin,
-                            bool draftIsMosaic) {
+                            uint32_t defTexId, int defW, int defH, dui::Vec2 defOrigin) {
     ShapeHash hh;
-    hh.Val(baseTexId); hh.Val(baseW); hh.Val(baseH);
     hh.Val(defTexId); hh.Val(defW); hh.Val(defH);
     hh.Val(defOrigin.x); hh.Val(defOrigin.y);
-    hh.Val(draftIsMosaic);
-    // 每条马赛克 i 的下垫图 = 底图 + shapes[0..i)；草稿马赛克 = 底图 + 全部形状。
-    // 所以只需哈希"最后一条马赛克之前"的前缀（草稿存在时 = 全部形状）——
-    // 之后画的形状、马赛克自身的几何都不影响任何下垫图，挪它们不必重建。
-    size_t mosaicCount = 0, lastMosaic = 0;
-    for (size_t i = 0; i < shapes.size(); ++i) {
-        if (shapes[i].tool == Tool::Mosaic) { ++mosaicCount; lastMosaic = i; }
-    }
-    hh.Val(mosaicCount);
-    const size_t n = draftIsMosaic ? shapes.size() : lastMosaic;
-    hh.Val(n);
-    for (size_t i = 0; i < n; ++i) HashShape(hh, shapes[i]);
+    // 下垫画布 = 马赛克 bbox 外扩后的区域：马赛克自身的几何参与画布定位，
+    // 拖动马赛克必须触发重建 → 哈希全部形状。重建只发生在手势结束 / 撤销等
+    // 单次场景（手势期间 preview 跳过），逐形状哈希不再有热路径代价。
+    hh.Val(shapes.size());
+    for (const auto& s : shapes) HashShape(hh, s);
     return hh.h;
 }
 
-void BuildMosaicUnderlays(dui::Window& win, uint32_t baseTexId, int baseW, int baseH,
+void BuildMosaicUnderlays(dui::Window& win,
                           uint32_t defTexId, int defW, int defH, dui::Vec2 defOrigin,
-                          const std::vector<Shape>& shapes, const Shape* draft,
+                          const std::vector<Shape>& shapes,
                           MosaicUnderlaySet& out) {
     out.samples.assign(shapes.size(), MosaicSampleTex{});
-    out.draftSample = MosaicSampleTex{};
     out.keepAlive.clear();
-    if (baseTexId == 0 || baseW <= 0 || baseH <= 0) return;
     if (defTexId == 0 || defW <= 0 || defH <= 0) return;
 
-    // 把"底图 + 前 prefixCount 个形状"离屏渲染成选区尺寸的采样纹理。
-    const auto renderPrefix = [&](size_t prefixCount, MosaicSampleTex& dst) -> bool {
+    // 每条马赛克的下垫画布 = 该马赛克的采样需求区域（bbox 外扩），裁到默认
+    // 采样纹理（整屏截图 / 选区图）的坐标域内。画布以默认纹理为底图内容：
+    // 选区之外也有真实图像，马赛克拖出选区后块平均色依然正确（旧实现画布
+    // 只有选区尺寸，选区外被钳到边缘/空像素，块色与背后图像不符）。
+    const auto renderUnderlay = [&](size_t prefixCount, const Shape& mosaic,
+                                    MosaicSampleTex& dst) -> bool {
+        // 采样需求 bbox（选区图像坐标）：矩形模式 = 对角矩形；涂抹模式 = 路径点包围盒。
+        float bx0, by0, bx1, by1;
+        if (IsStrokeShape(mosaic)) {
+            bx0 = by0 = 1e30f; bx1 = by1 = -1e30f;
+            for (const auto& pt : mosaic.pts) {
+                bx0 = std::min(bx0, pt.x); by0 = std::min(by0, pt.y);
+                bx1 = std::max(bx1, pt.x); by1 = std::max(by1, pt.y);
+            }
+        } else {
+            bx0 = float(std::min(mosaic.x0, mosaic.x1));
+            bx1 = float(std::max(mosaic.x0, mosaic.x1));
+            by0 = float(std::min(mosaic.y0, mosaic.y1));
+            by1 = float(std::max(mosaic.y0, mosaic.y1));
+        }
+        if (bx1 < bx0 || by1 < by0) return false;
+        // 外扩：块平均会读到片元所在 16px 块内的邻居像素，涂抹 quad 还外扩
+        // 笔刷半径 + AA 过渡带。
+        const float margin = float(std::max(1, mosaic.width)) * 0.5f +
+                             float(kMosaicBlockPx) + 4.f;
+        // 选区图像坐标 → 默认纹理坐标，裁到纹理域内（域外采样本来就被钳边，
+        // 画布不必覆盖）。
+        float cx0 = std::clamp(defOrigin.x + bx0 - margin, 0.f, float(defW));
+        float cy0 = std::clamp(defOrigin.y + by0 - margin, 0.f, float(defH));
+        float cx1 = std::clamp(defOrigin.x + bx1 + margin, 0.f, float(defW));
+        float cy1 = std::clamp(defOrigin.y + by1 + margin, 0.f, float(defH));
+        if (cx1 - cx0 < 1.f || cy1 - cy0 < 1.f) return false;
+        // 画布原点对齐块网格：下垫图的块相位与默认采样纹理完全一致。
+        cx0 = std::floor(cx0 / kMosaicBlockPx) * kMosaicBlockPx;
+        cy0 = std::floor(cy0 / kMosaicBlockPx) * kMosaicBlockPx;
+        const int cw = static_cast<int>(std::ceil(cx1 - cx0));
+        const int ch = static_cast<int>(std::ceil(cy1 - cy0));
         dui::Bitmap bmp;
-        const uint32_t w = static_cast<uint32_t>(baseW);
-        const uint32_t h = static_cast<uint32_t>(baseH);
-        const bool ok = win.RenderToBitmap(w, h, [&](dui::graphics::Painter& p) {
-            p.AddImageQuad(baseTexId, dui::Rect{ 0.f, 0.f, float(w), float(h) },
-                           0xFFFFFFFFu, 1.f, dui::Rect{ 0.f, 0.f, 1.f, 1.f });
+        const bool ok = win.RenderToBitmap(static_cast<uint32_t>(cw), static_cast<uint32_t>(ch),
+                                           [&](dui::graphics::Painter& p) {
+            // 底 = 默认采样纹理在画布域内的部分（选区底图是它的裁剪，内容一致）。
+            p.AddImageQuad(defTexId, dui::Rect{ 0.f, 0.f, float(cw), float(ch) },
+                           0xFFFFFFFFu, 1.f,
+                           dui::Rect{ cx0 / float(defW), cy0 / float(defH),
+                                      float(cw) / float(defW), float(ch) / float(defH) });
             ShapeRenderCtx ctx{};
-            ctx.originPx = { 0.f, 0.f };
+            // 选区原点在画布里的位置：形状坐标（选区图像像素）→ 画布像素的偏移。
+            ctx.originPx = { defOrigin.x - cx0, defOrigin.y - cy0 };
             ctx.pxPerImagePx = 1.f;
             ctx.dpiScale = 1.f;
             ctx.srcTexId = defTexId;
@@ -483,7 +560,7 @@ void BuildMosaicUnderlays(dui::Window& win, uint32_t baseTexId, int baseW, int b
         dst.texId = tex->id;
         dst.w = static_cast<int>(bmp.width);
         dst.h = static_cast<int>(bmp.height);
-        dst.originPx = { 0.f, 0.f };
+        dst.originPx = { defOrigin.x - cx0, defOrigin.y - cy0 };
         out.keepAlive.push_back(std::move(tex));
         return true;
     };
@@ -492,12 +569,7 @@ void BuildMosaicUnderlays(dui::Window& win, uint32_t baseTexId, int baseW, int b
     for (size_t i = 0; i < shapes.size(); ++i) {
         if (shapes[i].tool != Tool::Mosaic) continue;
         MosaicSampleTex t{};
-        if (renderPrefix(i, t)) out.samples[i] = t;
-    }
-    // 草稿马赛克恒在全部已提交形状之上：下垫图 = 底图 + 全部形状。
-    if (draft != nullptr && draft->tool == Tool::Mosaic) {
-        MosaicSampleTex t{};
-        if (renderPrefix(shapes.size(), t)) out.draftSample = t;
+        if (renderUnderlay(i, shapes[i], t)) out.samples[i] = t;
     }
 }
 

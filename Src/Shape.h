@@ -2,9 +2,11 @@
 // 所有形状坐标都相对"选区图像"左上角（物理像素），与 Raster 像素一一对应。
 #pragma once
 #include "pch.h"
-#include "Raster.h"
 
 namespace sc {
+
+// 圆周率（序号嘴的三角函数、嘴尖方位角换算共用）。
+inline constexpr float kPi = 3.14159265358979323846f;
 
 enum class Tool : uint8_t {
     None,        // 无工具：拖拽选区 / 选中已有形状
@@ -12,7 +14,6 @@ enum class Tool : uint8_t {
     Ellipse,
     Arrow,
     Number,
-    Curve,
     Line,
     Mosaic,
     Eraser,
@@ -26,9 +27,11 @@ struct Shape {
     bool filled = false;             // 填充/半透明/粗体/矩形等开关（随工具而异）
 
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // 主矩形/线段
-    float angleDeg = 90.f;                // 序号嘴的指向（屏幕角：0 = 右，90 = 下；
-                                          // 默认向下 = 目标项目 ShapeNumber angle 270）
-    std::vector<dui::Vec2> pts;             // 曲线
+    float angleDeg = 90.f;                // 序号嘴的指向，角度制。本项目 y 轴向下
+                                          // （图像像素坐标），故 0 = 右、90 = 下、180 = 左、
+                                          // 270 = 上；默认 90 = 嘴朝下。目标项目 ShapeNumber
+                                          // 用 y 轴向上的角度，同一朝向记作 270。
+    std::vector<dui::Vec2> pts;             // 自由路径（线条 / 涂抹笔画）
     int number = 0;                         // 标号
     std::wstring text;                      // 文本
 
@@ -68,11 +71,16 @@ struct ShapeView {
         return { originDip.x + rPx.x * pxToDip.x, originDip.y + rPx.y * pxToDip.y,
                  rPx.w * pxToDip.x, rPx.h * pxToDip.y };
     }
+    // 客户区 DIP 矩形 → 形状图像像素矩形（包围盒夹点缩放在 DIP 空间挪边后换算回来）。
+    dui::Rect ToShapePx(const dui::Rect& rDip) const {
+        return { (rDip.x - originDip.x) / pxToDip.x, (rDip.y - originDip.y) / pxToDip.y,
+                 rDip.w / pxToDip.x, rDip.h / pxToDip.y };
+    }
 };
 
 // 形状夹点（客户区 DIP）：数量/位置对齐目标项目各 Shape::draggers ——
 // 矩形/椭圆/矩形模式马赛克/矩形模式橡皮擦 8（包围盒）、箭头/直线/涂抹模式马赛克/
-// 涂抹模式橡皮擦 2（起点/终点）、序号 3（圆心/嘴尖/对面中点）、文本/曲线 0（无，
+// 涂抹模式橡皮擦 2（起点/终点）、序号 3（圆心/嘴尖/对面中点）、文本 0（无，
 // 只能整体拖动）。截图窗口与钉图窗口共用。
 std::vector<dui::Vec2> ShapeDraggersDip(const Shape& sh, const ShapeView& view);
 
@@ -91,6 +99,18 @@ inline bool BoxResizeShape(const Shape& sh) {
 // backup = 按下时的形状快照（路径/端点都从它起算）；trail = 跨移动事件累积的轨迹；
 // px/py = 鼠标图像坐标（相对底图左上角）。同时同步 x0/y0/x1/y1 端点字段。
 void AppendExtendTrail(std::vector<dui::Vec2>& trail, dui::Vec2 p, dui::Vec2 anchor);
+// 追一个路径点（首次落笔 / 拖拽途中）：与上一个点距离不足 minDist 图像像素的
+// 抖动丢掉。鼠标事件比像素密（高回报率鼠标 / 同一像素内抖动），不过滤会让 pts
+// 堆满重合点：SDF 描边每段发一个 quad、命中测试逐段求距离，都会被点数放大。
+// 返回是否真的追加了。
+inline bool PushTrailPoint(std::vector<dui::Vec2>& pts, dui::Vec2 p, float minDist = 1.f) {
+    if (!pts.empty()) {
+        const float dx = p.x - pts.back().x, dy = p.y - pts.back().y;
+        if (dx * dx + dy * dy < minDist * minDist) return false;
+    }
+    pts.push_back(p);
+    return true;
+}
 void ExtendFreePath(Shape& sh, const Shape& backup, std::vector<dui::Vec2>& trail,
                     bool first, float px, float py, bool shift);
 
@@ -99,10 +119,6 @@ void ExtendFreePath(Shape& sh, const Shape& backup, std::vector<dui::Vec2>& trai
 // 续画、序号挪圆心/转向/改半径。返回 true 表示形状已更新。截图窗口与钉图窗口共用。
 bool DragShapeAnchor(Shape& sh, const Shape& backup, int handle, dui::Vec2 pPx,
                      std::vector<dui::Vec2>& trail, bool shift);
-inline bool IsTwoPointTool(Tool t) {
-    return t == Tool::Rect || t == Tool::Ellipse || t == Tool::Arrow ||
-           t == Tool::Line || t == Tool::Mosaic || t == Tool::Eraser;
-}
 
 // 马赛克 / 橡皮擦有两种形态（与目标项目 ScreenCapture 的 isMosaicRect /
 // isEraserRect 同义）：
@@ -114,12 +130,6 @@ inline bool IsStrokeTool(Tool t) { return t == Tool::Mosaic || t == Tool::Eraser
 inline bool IsStrokeShape(const Shape& s) { return IsStrokeTool(s.tool) && !s.filled; }
 
 // 马赛克的色块尺寸：固定 16px 方块。
-// 早期用 1/3 + 下限 6px，在截图上把水平文字行平均成横向条纹；48px 又太大，
-// 一笔涂抹带里只塞得下 1~2 列方块；24px 仍偏大。现在固定 16px：带子里能
-// 排下多列小方块，又不会把整行文字平均成看不出颗粒的糊状色。
-inline int MosaicBlockSize(int brushPx) {
-    (void)brushPx;          // 固定尺寸，不再随笔刷宽度变化
-    return 16;
-}
+constexpr int kMosaicBlockPx = 16;
 
 }  // namespace sc

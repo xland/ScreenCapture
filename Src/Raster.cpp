@@ -65,12 +65,6 @@ void Raster::Assign(const Raster& src) {
     px = src.px;
 }
 
-uint32_t Raster::GetPixel(int x, int y) const noexcept {
-    if (x < 0 || y < 0 || x >= w || y >= h) return 0;
-    const uint8_t* p = px->data() + (static_cast<size_t>(y) * w + x) * 4;
-    return (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[0]);
-}
-
 std::tuple<int, int, int> Raster::GetRGB(int x, int y) const noexcept {
     if (x < 0 || y < 0 || x >= w || y >= h) return {0, 0, 0};
     const uint8_t* p = px->data() + (static_cast<size_t>(y) * w + x) * 4;
@@ -125,6 +119,22 @@ std::wstring NormalizePath(const std::wstring& in) {
         out.push_back(ch);
     }
     return out;
+}
+
+// 按扩展名推断编码格式：只认最后一段路径里的最后一个 '.'（目录名里的点不算，
+// 如 "D:\my.dir\a" 仍按无扩展名处理），大小写不敏感。
+// 注意别用 path.substr(path.size() - 4) 之类的定长截取 —— ".jpeg" 有 5 个字符，
+// 定长截取会把它截成 "jpeg" 永远匹配不上（曾导致 .jpeg 文件里装的是 PNG 数据）。
+ImageFormat FormatFromPath(const std::wstring& path) {
+    const size_t sep = path.find_last_of(L"\\/");
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return ImageFormat::Png;
+    if (sep != std::wstring::npos && dot < sep) return ImageFormat::Png;
+    std::wstring ext = path.substr(dot);
+    for (wchar_t& ch : ext) ch = static_cast<wchar_t>(::towlower(ch));
+    if (ext == L".jpg" || ext == L".jpeg") return ImageFormat::Jpeg;
+    if (ext == L".bmp") return ImageFormat::Bmp;
+    return ImageFormat::Png;
 }
 
 namespace {
@@ -195,13 +205,7 @@ std::wstring ResolveSavePath(ImageFormat& fmt) {
         std::wstring parent;
         EnsureDirectory(base.substr(0, sep), parent);
     }
-    const size_t dot = base.find_last_of(L'.');
-    if (dot != std::wstring::npos && (sep == std::wstring::npos || dot > sep)) {
-        std::wstring ext = base.substr(dot);
-        for (wchar_t& ch : ext) ch = static_cast<wchar_t>(::towlower(ch));
-        if (ext == L".jpg" || ext == L".jpeg") fmt = ImageFormat::Jpeg;
-        else if (ext == L".bmp") fmt = ImageFormat::Bmp;
-    }
+    fmt = FormatFromPath(base);
     return base;
 }
 

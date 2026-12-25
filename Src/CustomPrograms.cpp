@@ -5,8 +5,10 @@
 //  注册时只交描述结构（顶点属性 / stride / HLSL / emit），D3D11 对象由
 //  DUI 按 ProgramId 懒编译、每 Device 缓存一份；业务不接触 d3d11.h。
 //
-//  Image / Mosaic / Poly 仍由 DUI 内建指令发出（UI 层的 dui::Image 等元素
-//  无法从业务侧改写），所以注册后再把它们映射到这三个 op。
+//  Image / Poly 仍由 DUI 内建指令发出（UI 层的 dui::Image 等元素
+//  无法从业务侧改写），所以注册后再把它们映射到这两个 op。
+//  Mosaic 是纯业务概念，DUI 不再提供：顶点格式 MosaicVertex 自持，
+//  指令由 ShapeRenderer 直接 AddProgram(sc::MosaicProgram()) 发出。
 // ============================================================================
 
 #include "pch.h"
@@ -146,9 +148,10 @@ float4 PSMain(PSInM i) : SV_Target {
     float2 buv = suv / i.block;
     float2 bi  = floor(buv);
     float4 sum = float4(0.0, 0.0, 0.0, 0.0);
-    // 16×16 分层采样：48px 块的采样间距 3px（配合线性过滤覆盖约 ±0.5px），
-    // 能把 1~2px 的文字笔画计入块平均。4×4 采样间距 12px 会漏掉细笔画，
-    // 白底上所有块都接近纯白，看不到"不同颜色的方块"。
+    // 16×16 分层采样，样本点落在块内 (k+0.5)/16 处 —— 色块边长固定 16px
+    // （sc::kMosaicBlockPx），即块内每 1px 一个样本，配合线性过滤覆盖约 ±0.5px，
+    // 能把 1~2px 的文字笔画计入块平均。采样数太少（如 4×4 → 间距 4px）会漏掉
+    // 细笔画，白底上所有块都接近纯白，看不到"不同颜色的方块"。
     [loop]
     for (int j = 0; j < 16; ++j) {
         [loop]
@@ -159,7 +162,7 @@ float4 PSMain(PSInM i) : SV_Target {
     }
     float4 t = sum / 256.0;
     // 不再人为压暗块边界：白底细文字上，暗边会留下类似文字笔画的黑色痕迹。
-    // 方格靠 48px 块平均色本身的差异显示。
+    // 方格靠 16px 块平均色本身的差异显示。
     float cov = 1.0;
     if (i.mr > 0.0) {
         cov = 1.0 - smoothstep(-0.5, 0.5, sdSegMask(i.local, i.cap.xy, i.cap.zw) - i.mr);
@@ -336,6 +339,23 @@ struct StrokeVertex {
     float count, radius, texW;  // 路径点数 / 描边半径 / 纹理宽度
     uint32_t color;          // R8G8B8A8（straight alpha）
 };  // 48B
+
+// 马赛克顶点（业务自有布局，原 DUI 内建 MosaicVertex，DUI 已不再提供马赛克概念）：
+// 位置 + 目标矩形内归一化位置 + 局部坐标 + 源 uv 矩形 + 块尺寸（uv 单位）
+//   + 胶囊遮罩 + 颜色。
+// 块网格**全局对齐**：块边界落在源纹理的固定网格上（块尺寸 = ku/kv 个 uv），
+// 因此同一笔画的各段（每段一个 quad）之间不会错位出缝。
+struct MosaicVertex {
+    float    x, y;            // 物理像素
+    float    u, v;            // 目标矩形内归一化位置（0..1）
+    float    lx, ly;          // 相对中心偏移（物理像素）
+    float    s0, s1, s2, s3;  // 源区域 uv 矩形 (u0, v0, u1, v1)
+    float    ku, kv;          // 块尺寸（uv 单位）
+    float    ax, ay;          // 胶囊线段端点 A（相对中心，物理像素）
+    float    bx, by;          // 胶囊线段端点 B
+    float    mr;              // 胶囊半径（物理像素）；<= 0 无遮罩
+    uint32_t color;           // R8G8B8A8 内存序（straight alpha）
+};  // 72B
 
 void EmitImage(const EmitContext& e) {
     const PaintCommand& c = e.cmd;
@@ -529,8 +549,8 @@ bool RegisterCustomPrograms(String& error) {
         }, &EmitStroke, true, ProgramSampler::LinearClamp, error)) return false;
 
     // UI 层的 dui::Image 等仍在发内建 op；映射到业务程序即可逐像素复刻旧行为。
+    // 马赛克不走映射：DUI 已不提供 Mosaic op，由 ShapeRenderer 直接 AddProgram。
     if (!MapPaintOpToProgram(PaintOp::Image, g_image, error) ||
-        !MapPaintOpToProgram(PaintOp::Mosaic, g_mosaic, error) ||
         !MapPaintOpToProgram(PaintOp::Poly, g_poly, error)) return false;
 
     g_registered = true;
@@ -545,9 +565,7 @@ bool EnableCustomPrograms(dui::Window& window, String& error) {
            window.EnablePaintProgram(g_stroke, true, error);
 }
 
-ProgramId ImageProgram() { return g_image; }
 ProgramId MosaicProgram() { return g_mosaic; }
-ProgramId PolyProgram() { return g_poly; }
 ProgramId StrokeProgram() { return g_stroke; }
 
 }  // namespace sc

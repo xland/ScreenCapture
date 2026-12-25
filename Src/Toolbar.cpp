@@ -16,7 +16,7 @@ constexpr ToolDef kTools[] = {
 };
 constexpr wchar_t kGlyphUndo = L'\uED85', kGlyphRedo = L'\uED8A';
 constexpr float kBtn = 32.f, kSep = 1.f, kIcon = 13.f;  // 原项目图标字号 13
-constexpr dui::Color kWhite = 0xFFFFFFFF, kBorder = 0xFFA8A8A8;
+constexpr dui::Color kWhite = 0xFFFFFFFF;
 constexpr dui::Color kToolbarBorder = 0xFF1677FF;   // 两个工具条的 1px 蓝框
 
 constexpr dui::Color kHover = 0xFFF2F2F2, kSelected = 0xFFE6F4FF;
@@ -103,7 +103,6 @@ SliderCfg Cfg(sc::Tool t) {
     case sc::Tool::Ellipse: return { 1.f, 26.f,  2.f, true,  L'\uE600' };
     case sc::Tool::Arrow:   return { 1.f, 16.f,  3.f, true,  L'\uE604' };
     case sc::Tool::Number:  return { 6.f, 86.f, 16.f, true,  L'\uE605' };
-    case sc::Tool::Curve:   return { 1.f, 26.f,  2.f, true,  L'\uE601' };
     case sc::Tool::Line:    return { 1.f, 60.f, 12.f, true,  L'\uE607' };
     case sc::Tool::Mosaic:  return { 18.f, 68.f, 28.f, false, L'\uE602' };
     case sc::Tool::Eraser:  return { 18.f, 68.f, 28.f, false, L'\uE602' };
@@ -348,7 +347,6 @@ dui::Panel* MainToolbar::AddIconBtn(wchar_t glyph) {
         .Width(kIcon).Height(kIcon).FontSize(kIcon).Color(kInk));
     icon->SetGlyph(glyph, IconFamily());
     btns_.push_back(b);
-    icons_.push_back(icon);
     return b;
 }
 
@@ -359,7 +357,6 @@ dui::Panel* MainToolbar::AddIconBtn(dui::IconName name) {
     // 使用 DUI 内置图标（Segoe MDL2 Assets 系统字体，不依赖 Res\iconfont.ttf）。
     icon->SetIcon(name);
     btns_.push_back(b);
-    icons_.push_back(icon);
     return b;
 }
 
@@ -369,7 +366,6 @@ dui::Panel* MainToolbar::AddSeparator() {
         .AlignSelf(dui::Align::Center)   // 容器是 Stretch：分隔条显式高 + 单项居中
         .Background(0xFFDDDDDD));
     btns_.push_back(s);
-    icons_.push_back(nullptr);
     return s;
 }
 
@@ -429,7 +425,6 @@ void SubToolbar::InitStyles() {
     styles_[static_cast<int>(sc::Tool::Ellipse)] = { 0xFFCF1322,  2, false };
     styles_[static_cast<int>(sc::Tool::Arrow)]   = { 0xFFCF1322,  3, true  };
     styles_[static_cast<int>(sc::Tool::Number)]  = { 0xFFCF1322, 16, true  };
-    styles_[static_cast<int>(sc::Tool::Curve)]   = { 0xFFCF1322,  2, false };
     styles_[static_cast<int>(sc::Tool::Line)]    = { 0xFFCF1322, 12, false };
     styles_[static_cast<int>(sc::Tool::Mosaic)]  = { 0xFFCF1322, 28, false };
     styles_[static_cast<int>(sc::Tool::Eraser)]  = { 0xFFCF1322, 28, false };
@@ -459,7 +454,7 @@ void SubToolbar::ApplyRootStyle() {
         // 2 + 边框 2），MeasuredSize / SetAnchor 的定位靠它。
         .Height(kBtn - 2.5f + 4.f)
         .Padding(1.f)
-        .Background(kBg)
+        .Background(kWhite)
         // 与主工具条一致：1px 蓝框交给 DUI 画（像素对齐，避免白虚边）。
         .BorderWidth(1.f).BorderColor(kToolbarBorder)
         .Visible(false));
@@ -475,9 +470,10 @@ void SubToolbar::SetTool(sc::Tool tool) {
     Set(dui::Prop::Visible, true);
 }
 
-// 滑块悬停提示：绝对定位标签，挂在根节点上（画在内容之后，不被兄弟节点遮住），
-// 固定在子工具条正上方，x 跟随指针位置。用 DUI 元素而非系统 Tooltip 窗口：
-// 与工具栏同一种渲染与 DPI 缩放，无 HWND 与延迟。
+// 滑块悬停提示：绝对定位标签，挂在 SubToolbar 自身（不是 content_）上 —— 加在
+// content_ 之后创建，画在内容之后，不被兄弟节点遮住。固定在子工具条正上方，
+// x 跟随指针位置。用 DUI 元素而非系统 Tooltip 窗口：与工具栏同一种渲染与 DPI
+// 缩放，无 HWND 与延迟。
 void SubToolbar::UpdateTip(float sliderLocalX, float value, bool show) {
     if (tip_ == nullptr || tipText_ == nullptr || slider_ == nullptr) return;
     if (!show) {
@@ -513,7 +509,6 @@ void SubToolbar::Rebuild() {
     content_ = nullptr;
     toggleBtn_ = nullptr;
     slider_ = nullptr;
-    colorBtns_.clear();
     checkIcons_.clear();
 
     const auto cfg = Cfg(tool_);
@@ -546,7 +541,7 @@ void SubToolbar::Rebuild() {
         styles_[ToolIndex(tool_)].width = static_cast<int>(std::lround(v));
         if (onChanged) onChanged();
     };
-    // 滑块悬停提示（首次 Rebuild 时创建，之后常驻在根节点，隐藏重置）。
+    // 滑块悬停提示（首次 Rebuild 时创建，之后常驻在 SubToolbar 自身，隐藏重置）。
     if (tip_ == nullptr) {
         tip_ = AddChild<dui::Panel>(dui::Style()
             .Position(dui::Position::Absolute).ZIndex(10)
@@ -582,7 +577,6 @@ void SubToolbar::Rebuild() {
         // dui::Icon 的渲染字号只认 SetFontSize（样式 FontSize 不生效）。
         icon->SetFontSize(kSwatch);
         icon->SetIcon(dui::IconName::CheckboxFill);
-        colorBtns_.push_back(b);
         checkIcons_.push_back(icon);
         b->OnClick([this, i](dui::PointerEvent&) {
             styles_[ToolIndex(tool_)].color = kPalette[i];

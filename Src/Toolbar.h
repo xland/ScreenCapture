@@ -41,7 +41,6 @@ public:
     ToolSlider();
     void Configure(float min, float max, float value);
     void SetValue(float value);
-    float Value() const noexcept { return value_; }
 
 private:
     dui::Panel* fill_ = nullptr;
@@ -75,7 +74,6 @@ public:
     void SetShown(bool on);
     void SetPlace(float leftDip, float topDip);
     void SetPinVisible(bool on);   // 钉窗里隐藏"钉住"按钮（只留撤销/重做/保存/复制）
-    sc::Tool CurrentTool() const noexcept { return current_; }
     // scale：边框宽按整物理像素量化，测量必须与布局用同一缩放，否则尺寸差半像素。
     dui::Vec2 MeasuredSize(float scale);
     // 指定工具按钮**中心相对主工具条左边**的偏移（DIP）——对齐原项目
@@ -84,7 +82,6 @@ public:
 
 private:
     std::vector<dui::Panel*> btns_;
-    std::vector<dui::Icon*> icons_;
     std::vector<sc::Tool> toolOrder_;
     dui::Panel* pinBtn_ = nullptr;
     sc::Tool current_ = sc::Tool::None;
@@ -112,16 +109,15 @@ public:
     void SyncSliderValue(sc::Tool tool, int logicalValue);
 
 private:
-    static constexpr float kBtn = 32.f, kSliderW = 80.f;
-    static constexpr dui::Color kBg = 0xFFFFFFFF, kBorder = 0xFFA8A8A8;
+    static constexpr float kBtn = 32.f;
+    static constexpr dui::Color kBorder = 0xFFA8A8A8;
 
     dui::Panel* content_ = nullptr;
     dui::Panel* toggleBtn_ = nullptr;
     ToolSlider* slider_ = nullptr;
-    std::vector<dui::Panel*> colorBtns_;
     std::vector<dui::Icon*> checkIcons_;
-    // 滑块悬停提示：绝对定位的小标签，悬浮在子工具条正上方（属根节点，
-    // 画在内容之后，不被后续兄弟节点盖住）。
+    // 滑块悬停提示：绝对定位的小标签，悬浮在子工具条正上方（挂在 SubToolbar 自身
+    // 而非 content_，创建顺序在 content_ 之后，画在内容之后不被盖住）。
     dui::Panel* tip_ = nullptr;
     dui::Text* tipText_ = nullptr;
     dui::String tipShownValue_;   // 提示当前显示的文字（值未变不重设，避免重复重排）

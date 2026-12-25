@@ -76,7 +76,11 @@ Overlay::Overlay() {
 void Overlay::UpdateLabel(float scale) {
     if (!label_) return;
     if (!showLabel || selDip.w <= 0.f || selDip.h <= 0.f) {
-        label_->SetStyle(LabelBoxStyle(0.f, 0.f, 1.f, false));
+        if (!labelHidden_) {
+            label_->SetStyle(LabelBoxStyle(0.f, 0.f, 1.f, false));
+            labelHidden_ = true;
+            labelGeomValid_ = false;
+        }
         return;
     }
     const int x = static_cast<int>(std::lround(selDip.x * scale));
@@ -86,23 +90,56 @@ void Overlay::UpdateLabel(float scale) {
     const int w = r - x, h = b - y;
     wchar_t buf[128];
     swprintf_s(buf, L"X:%d Y:%d R:%d B:%d W:%d H:%d", x, y, r, b, w, h);
-    labelText_->SetText(buf);
+    if (labelTextCache_ != buf) {
+        labelTextCache_ = buf;
+        labelText_->SetText(buf);
+    }
 
-    // 宽度用框架测量（MeasureTextRun 与排版走同一个 DWrite 引擎，LineHeight(1.f)
-    // 同口径），不再按字符数估算。注意 MeasureTextRun 的字号参数是**物理像素**
-    // （内部按 fontSizePx/scale 转回 DIP 排版），与 dui::Text 的 FontSize(DIP)
-    // 对齐必须乘 scale —— 不乘的话缩放 ≠ 100% 时量出来的宽度偏小，
-    // 信息框装不下文字就换行。
+    // 宽度不再每帧测量：文本形如 "X:%d Y:%d ..."，宽度只取决于各数字的位数与符号。
+    // 把每个数字换成等位数的 '9' 拼出"预算串"（等宽数字下与真实文本等宽、否则为
+    // 上界），预算串与缩放没变就复用上次量得的宽度 —— 拖动时数字每帧都在变，但
+    // 位数很少变，绝大多数事件不再触发 DWrite 排版。
     const float sc = scale > 0.f ? scale : 1.f;
-    const float textWDip = dui::graphics::MeasureTextRun(buf, kLabelFont * sc, sc).x / sc;
-    const float labelW = textWDip + kLabelPad * 2.f;
+    std::wstring budget;
+    auto appendNum = [&budget](int v) {
+        if (v < 0) { budget.push_back(L'-'); v = -v; }
+        int digits = 1;
+        for (int t = v; t >= 10; t /= 10) ++digits;
+        budget.append(static_cast<size_t>(digits), L'9');
+    };
+    budget = L"X:"; appendNum(x);
+    budget += L" Y:"; appendNum(y);
+    budget += L" R:"; appendNum(r);
+    budget += L" B:"; appendNum(b);
+    budget += L" W:"; appendNum(w);
+    budget += L" H:"; appendNum(h);
+    if (!labelBudgetValid_ || labelBudgetScale_ != sc || budget != labelBudget_) {
+        // 宽度用框架测量（MeasureTextRun 与排版走同一个 DWrite 引擎，LineHeight(1.f)
+        // 同口径），不再按字符数估算。注意 MeasureTextRun 的字号参数是**物理像素**
+        // （内部按 fontSizePx/scale 转回 DIP 排版），与 dui::Text 的 FontSize(DIP)
+        // 对齐必须乘 scale —— 不乘的话缩放 ≠ 100% 时量出来的宽度偏小，
+        // 信息框装不下文字就换行。
+        labelTextWDip_ =
+            dui::graphics::MeasureTextRun(budget.c_str(), kLabelFont * sc, sc).x / sc;
+        labelBudget_ = std::move(budget);
+        labelBudgetScale_ = sc;
+        labelBudgetValid_ = true;
+    }
+    const float labelW = labelTextWDip_ + kLabelPad * 2.f;
     float lx = selDip.x;
     float ly = selDip.y - kLabelPad - kLabelH - kLabelPad;  // 紧贴选区上方
     if (ly < 0.f) {  // 顶出窗口上边时折回选区内部（原项目 makeLayout 同款）
         lx = selDip.x + kLabelPad;
         ly = selDip.y + kLabelPad;
     }
-    label_->SetStyle(LabelBoxStyle(lx, ly, labelW, true));
+    if (labelHidden_ || !labelGeomValid_ || labelGeom_.x != lx || labelGeom_.y != ly ||
+        labelGeomW_ != labelW) {
+        label_->SetStyle(LabelBoxStyle(lx, ly, labelW, true));
+        labelGeom_ = dui::Vec2{ lx, ly };
+        labelGeomW_ = labelW;
+        labelGeomValid_ = true;
+        labelHidden_ = false;
+    }
 }
 
 void Overlay::OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx, float scale) {
@@ -126,40 +163,23 @@ void Overlay::OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx, f
     }
 
     // 尺寸信息框不在 OnPaint 画：label_ 是绝对定位的 DUI Panel（背景/圆角走
-    // 通用 DrawBackground），文本居中由其 flex 布局完成。以下只画选区的
-    // 8 个拖拽夹点方块（与信息框无关）。
-    if (!showHandles) return;
-    if (!handles.empty()) {
-        // 形状专属夹点：箭头/直线 = 起终点、序号 = 圆心等（对齐目标项目）。
-        for (const auto& pt : handles) {
-            dui::Rect box{ pt.x - 3.f, pt.y - 3.f, 6.f, 6.f };
-            p.StrokeRoundRect(box, 0.f, 1.f, 0xFF000000, scale);
-        }
-        return;
-    }
-    // 默认：包围盒 8 夹点。把手沿用原项目 ShapeBase::brushDragger：6*dpi 黑色空心方块。
-    const auto pts = HandlePoints(selDip);
-    for (const auto& pt : pts) {
+    // 通用 DrawBackground），文本居中由其 flex 布局完成。以下只画形状的
+    // 专属夹点方块（与信息框无关）。
+    if (!showHandles || handles.empty()) return;
+    // 形状专属夹点：箭头/直线 = 起终点、序号 = 圆心等（对齐目标项目）。
+    for (const auto& pt : handles) {
         dui::Rect box{ pt.x - 3.f, pt.y - 3.f, 6.f, 6.f };
         p.StrokeRoundRect(box, 0.f, 1.f, 0xFF000000, scale);
     }
 }
 
 int Overlay::HitHandle(dui::Vec2 pt, float tol) const {
-    // 不显示把手（如形状没有夹点 / 空闲未悬停）时不参与命中，避免拿默认 8 点或
-    // 上一次的旧夹点误判。
+    // 不显示把手（如形状没有夹点 / 空闲未悬停）时不参与命中，避免拿上一次的
+    // 旧夹点误判。
     if (!showHandles) return -1;
-    if (!handles.empty()) {
-        for (size_t i = 0; i < handles.size(); ++i) {
-            if (std::fabs(pt.x - handles[i].x) <= tol && std::fabs(pt.y - handles[i].y) <= tol)
-                return static_cast<int>(i);
-        }
-        return -1;
-    }
-    const auto pts = HandlePoints(selDip);
-    for (int i = 0; i < 8; ++i) {
-        if (std::fabs(pt.x - pts[i].x) <= tol && std::fabs(pt.y - pts[i].y) <= tol)
-            return i;
+    for (size_t i = 0; i < handles.size(); ++i) {
+        if (std::fabs(pt.x - handles[i].x) <= tol && std::fabs(pt.y - handles[i].y) <= tol)
+            return static_cast<int>(i);
     }
     return -1;
 }

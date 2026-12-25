@@ -1,15 +1,13 @@
 #include "pch.h"
 #include "MainWindow.h"
-#include "Picker.h"
 #include "CustomPrograms.h"
 #include "WindowHighlight.h"
 
 namespace {
 // 坐标口径：全屏窗口原点、客户区原点、整屏底图(screen_)原点三者都对齐"虚拟桌面原点"，
 // 因此"客户区 DIP → 图像物理像素"只需乘 scale，不应再加减窗口原点。
-// 注意：形状坐标是相对**选区**左上角的图像像素，转客户区 DIP = selDip_ + px / s
-//（各调用点自行加 selDip_，别再造一个不带货偏移的转换器）。
-inline dui::Vec2 ClientToImage(dui::Vec2 pDip, float s) { return { pDip.x * s, pDip.y * s }; }
+// 注意：形状坐标是相对**形状坐标系原点**（shapeAnchorPx_，拖选区期间不逐帧平移）
+// 的图像像素；客户区 DIP ↔ 形状坐标统一走 ShapeXform()（含 DPI 缩放与拖选区偏移）。
 inline dui::Rect ClientToImageRect(const dui::Rect& r, float s) {
     return { r.x * s, r.y * s, r.w * s, r.h * s };
 }
@@ -41,7 +39,7 @@ MainWindow::MainWindow()
           .doubleClickMaximize = false,
           .topmost = true,
           .toolWindow = true,
-          .excludeFromCapture = true,   // 抓屏时排除覆盖窗自身
+          .excludeFromCapture = false,  // 允许被 PrintScreen 等截屏拍摄到
           .corner = dui::WindowCorner::NoRound,   // 本工具所有窗口都不带圆角
       }) {}
 
@@ -136,7 +134,9 @@ void MainWindow::GrabScreen() {
     RefreshBase();
 }
 
-// 底图变了才重新上传（选区确认 / 调整 / 框选预览）。
+// 底图变了才重新上传（选区确认 / 调整）。框选（Selecting）阶段不走这里 —— 预览
+// 走 PreviewSelectionCrop（拖选区期间不每步重裁重传整张图），这里只把 mark_ /
+// 形状层藏起来。
 // 拖动标记时不走这里 —— 否则每帧重传整张图，白费。
 void MainWindow::RefreshBase() {
     if (!shot_ || !mark_) return;
@@ -152,7 +152,7 @@ void MainWindow::RefreshBase() {
     if (shapeLayer_) {
         // 马赛克 / 橡皮擦采样**整屏截图**：选区外的坐标也落在纹理内 → 方块颜色
         // 在选区外同样正常（之前采样选区裁剪图，越界被 Clamp 成一片边缘色）。
-        shapeLayer_->SetSourceTexture(shot_->TextureId(), screen_.w, screen_.h, SelOriginPx());
+        SyncShapeSourceTexture();
         shapeLayer_->Set(dui::Prop::Visible, true);
     }
     LayoutLayers();
@@ -162,37 +162,32 @@ void MainWindow::RefreshBase() {
 // 标记变了：只让形状层重绘（GPU），底图与纹理都不动。
 void MainWindow::RefreshShapes() {
     if (!shapeLayer_) return;
-    RebuildMosaicUnderlaysIfNeeded();
-    shapeLayer_->InvalidatePaint();
-}
-
-// 马赛克采样要计入它下方已绘的元素（文本 / 矩形 / 椭圆等）：离屏渲染
-// "底图 + 该马赛克之前的全部形状"作为它的采样纹理。按缓存键判断是否需要重建。
-void MainWindow::RebuildMosaicUnderlaysIfNeeded() {
-    if (!shapeLayer_) return;
-    const bool ready = stage_ == Stage::Marking && mark_ && shot_ && !doc_.base.empty() &&
-                       mark_->TextureId() != 0 && shot_->TextureId() != 0;
-    if (!ready) {
-        if (mosaicUnderlayKeyValid_) {
-            shapeLayer_->SetMosaicUnderlays(sc::MosaicUnderlaySet{});
-            mosaicUnderlayKeyValid_ = false;
-        }
+    // 马赛克/橡皮擦手势（画草稿 / 拖拽移动缩放已有元素）：草稿与被拖拽的那一条
+    // 切粉色轮廓，其余已提交形状保持真实渲染；跳过下垫图重建 —— 手势期间不影响
+    // 显示，松手再重建。拖马赛克时旧实现每个鼠标事件都重建一次（审查报告 P0-2）。
+    const bool gesture = drawing_ || drag_.moving || drag_.resizing;
+    if (gesture) {
+        previewShapes_ = true;
+        shapeLayer_->SetPreview(true);
+        shapeLayer_->SetPreviewIndex(
+            (drag_.moving || drag_.resizing) ? drag_.selected : -1);
+        shapeLayer_->InvalidatePaint();
         return;
     }
-    const sc::Shape* draftForUnderlay =
-        (drawing_ && draft_.tool == sc::Tool::Mosaic) ? &draft_ : nullptr;
-    const uint64_t key = sc::MosaicUnderlayHash(
-        doc_.shapes, mark_->TextureId(), doc_.base.w, doc_.base.h,
-        shot_->TextureId(), screen_.w, screen_.h, SelOriginPx(),
-        draftForUnderlay != nullptr);
-    if (mosaicUnderlayKeyValid_ && key == mosaicUnderlayKey_) return;
-    sc::MosaicUnderlaySet under;
-    sc::BuildMosaicUnderlays(*this, mark_->TextureId(), doc_.base.w, doc_.base.h,
-                             shot_->TextureId(), screen_.w, screen_.h, SelOriginPx(),
-                             doc_.shapes, draftForUnderlay, under);
-    shapeLayer_->SetMosaicUnderlays(std::move(under));
-    mosaicUnderlayKey_ = key;
-    mosaicUnderlayKeyValid_ = true;
+    if (previewShapes_) {
+        previewShapes_ = false;
+        shapeLayer_->SetPreview(false);
+        shapeLayer_->SetPreviewIndex(-1);
+        mosaicUnderlays_.valid = false;   // 手势期间的形状变化全部走这次重建
+    }
+    // 马赛克采样要计入它下方已绘的元素（文本 / 矩形 / 椭圆等）：离屏渲染
+    // "底图 + 该马赛克之前的全部形状"作为它的采样纹理（按缓存键判断是否要重建）。
+    const bool ready = stage_ == Stage::Marking && mark_ && shot_ && !doc_.base.empty() &&
+                       mark_->TextureId() != 0 && shot_->TextureId() != 0;
+    sc::RebuildMosaicUnderlays(mosaicUnderlays_, *this, shapeLayer_, ready,
+                               shot_ ? shot_->TextureId() : 0, screen_.w, screen_.h,
+                               SelOriginPx(), doc_.shapes);
+    shapeLayer_->InvalidatePaint();
 }
 
 void MainWindow::PreviewSelectionCrop() {
@@ -205,11 +200,25 @@ void MainWindow::PreviewSelectionCrop() {
     const dui::Rect sp = SelPx();
     dispBaseW_ = int(sp.w);
     dispBaseH_ = int(sp.h);
-    // 选区变了 → 马赛克/橡皮擦的纹理原点跟着变（选区在整屏里的位置）。
-    if (shapeLayer_ && shot_)
-        shapeLayer_->SetSourceTexture(shot_->TextureId(), screen_.w, screen_.h, SelOriginPx());
+    // 拖选区期间形状不逐帧平移（锚在 shapeAnchorPx_），马赛克/橡皮擦的采样原点
+    // 也不变 → SyncShapeSourceTexture 稳态下不重复下发。
+    SyncShapeSourceTexture();
     LayoutLayers();
     mark_->Set(dui::Prop::Visible, false);
+}
+
+void MainWindow::SyncShapeSourceTexture() {
+    if (!shapeLayer_ || !shot_) return;
+    const uint32_t tex = shot_->TextureId();
+    const dui::Vec2 org = SelOriginPx();
+    if (srcTexOriginValid_ && srcTexId_ == tex &&
+        srcTexOriginPx_.x == org.x && srcTexOriginPx_.y == org.y) {
+        return;
+    }
+    shapeLayer_->SetSourceTexture(tex, screen_.w, screen_.h, org);
+    srcTexId_ = tex;
+    srcTexOriginPx_ = org;
+    srcTexOriginValid_ = true;
 }
 
 // 撤销 / 重做：只改形状，底图不变 → 只重绘形状层
@@ -219,12 +228,19 @@ void MainWindow::LayoutLayers() {
     if (!mark_ || !overlay_) return;
     const float s = Scale();
     const dui::Vec2 clientDip = ClientSizeDip();
-    overlay_->SetStyle(dui::Style()
-        .Position(dui::Position::Absolute).Left(0.f).Top(0.f)
-        .Width(clientDip.x).Height(clientDip.y).ZIndex(2));
-    shapeOverlay_->SetStyle(dui::Style()
-        .Position(dui::Position::Absolute).Left(0.f).Top(0.f)
-        .Width(clientDip.x).Height(clientDip.y).ZIndex(3));
+    // overlay_ / shapeOverlay_ 铺满整个客户区：只随客户区 DIP 尺寸变。拖选区每帧
+    // 调 LayoutLayers 时尺寸不变，跳过这两次 SetStyle（每次都会标脏布局）。
+    if (!layersStyleValid_ || layersClientDip_.x != clientDip.x ||
+        layersClientDip_.y != clientDip.y) {
+        overlay_->SetStyle(dui::Style()
+            .Position(dui::Position::Absolute).Left(0.f).Top(0.f)
+            .Width(clientDip.x).Height(clientDip.y).ZIndex(2));
+        shapeOverlay_->SetStyle(dui::Style()
+            .Position(dui::Position::Absolute).Left(0.f).Top(0.f)
+            .Width(clientDip.x).Height(clientDip.y).ZIndex(3));
+        layersClientDip_ = clientDip;
+        layersStyleValid_ = true;
+    }
     UpdateShapeOverlay();  // SetStyle 会重置 Visible，这里按选中状态恢复
     if (stage_ != Stage::Marking) return;
     const dui::Rect sp = SelPx();
@@ -248,9 +264,14 @@ void MainWindow::LayoutLayers() {
             .Left(fit.dstDip.x).Top(fit.dstDip.y)
             .Width(fit.dstDip.w).Height(fit.dstDip.h).ZIndex(1));
         shapeLayer_->Set(dui::Prop::Visible, true);   // SetStyle 会重置 Visible
-        // 图像左上角（客户区物理像素）与显示缩放（1 图像像素 = 多少物理像素）
-        shapeLayer_->SetMapping(dui::Vec2{ fit.dstDip.x * s, fit.dstDip.y * s },
-                                fit.pxPerImagePx);
+        // 图像左上角（客户区物理像素）与显示缩放（1 图像像素 = 多少物理像素）。
+        // 拖选区期间形状坐标仍锚在 shapeAnchorPx_（未平移），映射原点要加上
+        // 累计偏移（ShapeShiftPx），形状的屏幕绝对位置才不动。
+        const dui::Vec2 shift = ShapeShiftPx();
+        shapeLayer_->SetMapping(
+            dui::Vec2{ fit.dstDip.x * s + shift.x * fit.pxPerImagePx,
+                       fit.dstDip.y * s + shift.y * fit.pxPerImagePx },
+            fit.pxPerImagePx);
     }
 }
 
@@ -263,12 +284,21 @@ dui::Rect MainWindow::SelPx() const {
 }
 
 dui::Vec2 MainWindow::SelOriginPx() const {
+    // 形状坐标系的屏幕原点（客户区物理像素）：形状坐标锚在 shapeAnchorPx_ 上，
+    // 未拖选区时它就等于选区左上角；拖选区期间形状尚未平移（松手才应用），
+    // 所以原点保持按下时的选区，纹理映射 / 马赛克采样不逐帧变。
+    return { shapeAnchorPx_.x, shapeAnchorPx_.y };
+}
+
+dui::Vec2 MainWindow::ShapeShiftPx() const {
     const dui::Rect sp = SelPx();
-    return { sp.x, sp.y };
+    return { shapeAnchorPx_.x - sp.x, shapeAnchorPx_.y - sp.y };
 }
 
 // 选区变了 → 形状按 (旧选区原点 - 新选区原点) 平移，屏幕绝对位置不变。
 // 马赛克路径因此不会跟着选区跑（它标的是屏幕上的某块内容）。
+// 现在只在拖选区松手（OnCanvasUp）时调用一次：拖拽期间不动形状，靠 ShapeShiftPx
+// 累计偏移，手起一次 Move 到底。
 void MainWindow::RebaseShapesToSelection(const dui::Rect& newSelPx) {
     const int dx = int(std::lround(shapeAnchorPx_.x - newSelPx.x));
     const int dy = int(std::lround(shapeAnchorPx_.y - newSelPx.y));
@@ -304,18 +334,18 @@ void MainWindow::UpdateSelDip() {
 }
 
 void MainWindow::ClearShapeSelection() {
-    selectedShape_ = -1;
-    movingShape_ = resizingShape_ = false;
-    shapeChanged_ = false;
-    lastShapeDownIdx_ = -1;
-    hoverShape_ = -1;
-    extendTrail_.clear();
+    sc::ResetShapeDrag(drag_);
     UpdateShapeOverlay();
 }
 
 sc::ShapeView MainWindow::ShapeXform() const {
     const float s = Scale();
-    return sc::ShapeView{ { selDip_.x, selDip_.y }, { 1.f / s, 1.f / s } };
+    // 形状坐标锚在 shapeAnchorPx_ 上；拖选区期间形状未平移（显示的选区原点
+    // selDip_ 已在移动）→ 换算原点加回累计偏移 (anchor - 当前选区)，形状屏幕
+    // 位置不动；松手时 RebaseShapesToSelection 一次性应用并归零。
+    const dui::Vec2 off = ShapeShiftPx();
+    return sc::ShapeView{ { selDip_.x + off.x / s, selDip_.y + off.y / s },
+                          { 1.f / s, 1.f / s } };
 }
 
 void MainWindow::UpdateShapeOverlay() {
@@ -324,25 +354,28 @@ void MainWindow::UpdateShapeOverlay() {
     // 选中态（无工具）优先；其次是工具激活时的悬停态 —— 原项目 hover 到已绘元素
     // 时同样画 8 个夹点（WinPin::paint → shapeHover->paintDragger），两条路径复用
     // 同一层，它们不会同时成立（工具状态互斥）。
-    const bool sel = stage_ == Stage::Marking && tool_ == sc::Tool::None && !editingText_ &&
-                     selectedShape_ >= 0 && selectedShape_ < count;
+    const bool sel = stage_ == Stage::Marking && tool_ == sc::Tool::None && !text_.editing &&
+                     drag_.selected >= 0 && drag_.selected < count;
     const bool hov = !sel && stage_ == Stage::Marking && tool_ != sc::Tool::None &&
-                     !editingText_ && !drawing_ &&
-                     hoverShape_ >= 0 && hoverShape_ < count;
-    const int idx = sel ? selectedShape_ : (hov ? hoverShape_ : -1);
+                     !text_.editing && !drawing_ &&
+                     drag_.hover >= 0 && drag_.hover < count;
+    const int idx = sel ? drag_.selected : (hov ? drag_.hover : -1);
     if (idx < 0) {
+        // 把手层隐藏时把夹点一起清掉：否则 OnCanvasDown 里的 HitHandle 仍会拿上一条
+        // 形状的旧夹点误判命中，配上一个已失效的 drag_.selected 就去拖不存在的形状。
+        shapeOverlay_->handles.clear();
+        shapeOverlay_->showHandles = false;
         shapeOverlay_->Set(dui::Prop::Visible, false);
         return;
     }
     const float s = Scale();
     const auto b = doc_.shapes[idx].Bounds();
-    // 形状坐标是相对"选区裁剪图左上角"的图像像素：换算成客户区 DIP 除了除以
-    // DPI 缩放，还要加上选区自身的偏移（底图 mark_ 的显示矩形就是 selDip_，
-    // 见 LayoutLayers）——否则把手整体跑向窗口左上角。
-    shapeOverlay_->selDip = { selDip_.x + b.x / s, selDip_.y + b.y / s,
-                              b.w / s, b.h / s };
-    // 夹点按形状类型生成（共用 sc::ShapeDraggersDip：文本/画笔为空 = 无夹点，只能整体拖动）。
-    shapeOverlay_->handles = sc::ShapeDraggersDip(doc_.shapes[idx], ShapeXform());
+    // 形状坐标是相对"选区裁剪图左上角"的图像像素：用 ShapeXform 换算成客户区
+    // DIP（含 DPI 缩放与拖选区期间的累计偏移）——否则把手整体跑向窗口左上角。
+    const sc::ShapeView view = ShapeXform();
+    shapeOverlay_->selDip = view.ToDip(b);
+    // 夹点按形状类型生成（共用 sc::ShapeDraggersDip：文本为空 = 无夹点，只能整体拖动）。
+    shapeOverlay_->handles = sc::ShapeDraggersDip(doc_.shapes[idx], view);
     shapeOverlay_->showHandles = !shapeOverlay_->handles.empty();
     shapeOverlay_->Set(dui::Prop::Visible, true);
     shapeOverlay_->UpdateLabel(s);   // showLabel=false：隐藏标签
@@ -356,20 +389,20 @@ void MainWindow::UpdateCursor(dui::Vec2 posDip) {
         c = dui::Cursor::Crosshair;
     } else if (movingSel_) {
         c = dui::Cursor::SizeAll;
-    } else if (movingShape_) {
+    } else if (drag_.moving) {
         c = dui::Cursor::SizeAll;
-    } else if (resizingShape_) {
+    } else if (drag_.resizing) {
         // 包围盒夹点 = 方向箭头；端点/圆心夹点 = 移动光标（拖起来都是挪锚点）。
-        c = sc::BoxResizeShape(shapeBackup_) ? HandleCursor(shapeDragHandle_)
+        c = sc::BoxResizeShape(drag_.backup) ? HandleCursor(drag_.handle)
                                              : dui::Cursor::SizeAll;
     } else if (resizingSel_) {
         c = HandleCursor(dragHandle_);
-    } else if (tool_ != sc::Tool::None && hoverShape_ >= 0) {
+    } else if (tool_ != sc::Tool::None && drag_.hover >= 0) {
         // 压在已绘元素上：夹点 = 调尺寸（光标按把手方向变），边缘其他位置 = 移动。
         // shapeOverlay_->selDip 由 UpdateHover → UpdateShapeOverlay 同步成悬停元素。
         const int h = shapeOverlay_ ? shapeOverlay_->HitHandle(posDip, 7.f) : -1;
-        if (h >= 0 && hoverShape_ < static_cast<int>(doc_.shapes.size()) &&
-            sc::BoxResizeShape(doc_.shapes[hoverShape_])) {
+        if (h >= 0 && drag_.hover < static_cast<int>(doc_.shapes.size()) &&
+            sc::BoxResizeShape(doc_.shapes[drag_.hover])) {
             c = HandleCursor(h);
         } else {
             c = dui::Cursor::SizeAll;
@@ -381,11 +414,12 @@ void MainWindow::UpdateCursor(dui::Vec2 posDip) {
         // 压在已提交文本边缘带 = 可拖动（原项目 ShapeText::setCursor IDC_SIZEALL）；
         // 其余（框内 / 空白处）= 文本光标。
         bool onBorder = false;
-        c = (HitTextShape(posDip, onBorder) >= 0 && onBorder)
-                ? dui::Cursor::SizeAll : dui::Cursor::IBeam;
+        const int t = text_.editing ? -1
+            : sc::HitTextShapeAt(doc_.shapes, ShapeXform(), posDip, Scale(), onBorder);
+        c = (t >= 0 && onBorder) ? dui::Cursor::SizeAll : dui::Cursor::IBeam;
     } else if (tool_ != sc::Tool::None) {
         c = dui::Cursor::Crosshair;
-    } else if (HitShape(posDip) >= 0) {
+    } else if (sc::HitShapeAt(doc_.shapes, ShapeXform(), posDip) >= 0) {
         c = dui::Cursor::SizeAll;
     } else if (posDip.x >= selDip_.x && posDip.x <= selDip_.Right() &&
                posDip.y >= selDip_.y && posDip.y <= selDip_.Bottom()) {
@@ -398,73 +432,6 @@ void MainWindow::UpdateCursor(dui::Vec2 posDip) {
     // 只设 overlay_ 的光标在它的链上取不到。
     overlay_->Set(dui::Prop::Cursor, c);
     if (canvas_) canvas_->Set(dui::Prop::Cursor, c);
-}
-
-int MainWindow::HitShape(dui::Vec2 posDip) const {
-    if (stage_ != Stage::Marking || doc_.shapes.empty()) return -1;
-    const auto ip = ClientToImage(posDip, Scale());
-    const auto sp = SelPx();
-    const int x = int(ip.x - sp.x), y = int(ip.y - sp.y);
-    for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
-        if (doc_.shapes[i].HitTest(x, y, 4)) return i;
-    }
-    return -1;
-}
-
-// 已提交文本命中（原项目 ShapeText::mouseMove 的分区语义，tol/band 换算成图像
-// 像素）：先按包围盒外扩 band 判命中，再判是否压在四边边缘带 —— 原项目
-// hoverDraggerIndex 8（框边缘 = 拖动移动）与 1（框内部 = 再编辑）的等价物。
-int MainWindow::HitTextShape(dui::Vec2 posDip, bool& onBorder) const {
-    onBorder = false;
-    if (stage_ != Stage::Marking || editingText_ || doc_.shapes.empty()) return -1;
-    const float s = Scale();
-    const auto ip = ClientToImage(posDip, s);
-    const auto sp = SelPx();
-    const float x = ip.x - sp.x, y = ip.y - sp.y;
-    const float band = 5.f * s;   // 边缘带半宽（图像像素），与选区边框带 tol=5 DIP 同量级
-    for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
-        const sc::Shape& sh = doc_.shapes[i];
-        if (sh.tool != sc::Tool::Text || sh.text.empty()) continue;
-        const dui::Rect b = sh.Bounds();
-        if (x < b.x - band || x > b.Right() + band ||
-            y < b.y - band || y > b.Bottom() + band) continue;
-        onBorder = x <= b.x + band || x >= b.Right() - band ||
-                   y <= b.y + band || y >= b.Bottom() - band;
-        return i;
-    }
-    return -1;
-}
-
-// 路径带命中（区别于 HitShape 的包围盒命中）：鼠标压在元素的边框/笔画路径上。
-int MainWindow::HitShapePath(dui::Vec2 posDip) const {
-    if (stage_ != Stage::Marking || doc_.shapes.empty()) return -1;
-    const auto ip = ClientToImage(posDip, Scale());
-    const auto sp = SelPx();
-    const int x = int(ip.x - sp.x), y = int(ip.y - sp.y);
-    for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
-        if (doc_.shapes[i].HitPath(x, y, Scale())) return i;
-    }
-    return -1;
-}
-
-// 悬停命中 = 路径带命中 ∪ 夹点盒命中。原项目各 Shape::mouseMove 都是先查 8 个
-// dragger 盒（ShapeBase::isInRect，6 逻辑像素见方）再查形状本体 —— 椭圆角部的
-// 夹点在椭圆路径带之外，只判路径带的话鼠标一靠近夹点 hover 就丢了（夹点随
-// hover 消失，永远悬不上）。夹点盒与 Overlay 画的 6 DIP 方块同位同尺寸。
-int MainWindow::HitShapeHover(dui::Vec2 posDip) const {
-    if (stage_ != Stage::Marking || doc_.shapes.empty()) return -1;
-    const float s = Scale();
-    const auto ip = ClientToImage(posDip, s);
-    const auto sp = SelPx();
-    const int x = int(ip.x - sp.x), y = int(ip.y - sp.y);
-    const sc::ShapeView view = ShapeXform();
-    for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i) {
-        if (doc_.shapes[i].HitPath(x, y, s)) return i;
-        for (const auto& pt : sc::ShapeDraggersDip(doc_.shapes[i], view)) {
-            if (std::fabs(posDip.x - pt.x) <= 3.f && std::fabs(posDip.y - pt.y) <= 3.f) return i;
-        }
-    }
-    return -1;
 }
 
 // 选区蓝框的边框带命中（与矩形 shape 的 HitPath 边框带同语义，tol = 半带宽）：
@@ -499,12 +466,12 @@ int MainWindow::HitSelBorder(dui::Vec2 posDip, float tol) const {
 void MainWindow::UpdateHover(dui::Vec2 posDip) {
     int idx = -1;
     if (stage_ == Stage::Marking && tool_ != sc::Tool::None && tool_ != sc::Tool::Text &&
-        !editingText_ && !drawing_ && !movingShape_ && !resizingShape_ &&
+        !text_.editing && !drawing_ && !drag_.moving && !drag_.resizing &&
         !movingSel_ && !resizingSel_) {
-        idx = HitShapeHover(posDip);
+        idx = sc::HitShapeHoverAt(doc_.shapes, ShapeXform(), posDip, Scale());
     }
-    if (idx == hoverShape_) return;
-    hoverShape_ = idx;
+    if (idx == drag_.hover) return;
+    drag_.hover = idx;
     UpdateShapeOverlay();
     UpdateCursor(posDip);
 }
@@ -524,7 +491,7 @@ void MainWindow::AdjustShapeSize(int idx, int dir) {
     case sc::Tool::Number:
         break;
     default:
-        return;                  // 曲线/直线/马赛克/橡皮/文本没有滚轮调整
+        return;                  // 直线/马赛克/橡皮/文本没有滚轮调整
     }
     float lo = 0.f, hi = 0.f;
     if (!SliderRangeFor(sh.tool, lo, hi)) return;
@@ -536,40 +503,29 @@ void MainWindow::AdjustShapeSize(int idx, int dir) {
     sh.width = ToolValuePx(next, s);
     subToolbar_->SyncSliderValue(sh.tool, next);
     RefreshShapes();
-    if (idx == hoverShape_) UpdateShapeOverlay();   // 序号的包围盒跟半径走
+    if (idx == drag_.hover) UpdateShapeOverlay();   // 序号的包围盒跟半径走
 }
 
 // 滚轮：原项目只在"悬停到已绘元素上"时把滚轮转给该元素调尺寸
 // （WinPin::onWheel → shapeHover->mouseWheel），其余情况不消费。
 void MainWindow::OnCanvasWheel(dui::WheelEvent& e) {
-    if (stage_ != Stage::Marking || editingText_ || e.horizontal) return;
-    if (drawing_ || movingShape_ || resizingShape_ || movingSel_ || resizingSel_) return;
-    if (hoverShape_ < 0 || hoverShape_ >= static_cast<int>(doc_.shapes.size())) return;
-    AdjustShapeSize(hoverShape_, e.delta > 0.f ? 1 : -1);
+    if (stage_ != Stage::Marking || text_.editing || e.horizontal) return;
+    if (drawing_ || drag_.moving || drag_.resizing || movingSel_ || resizingSel_) return;
+    if (drag_.hover < 0 || drag_.hover >= static_cast<int>(doc_.shapes.size())) return;
+    AdjustShapeSize(drag_.hover, e.delta > 0.f ? 1 : -1);
     e.handled = true;
 }
 
 void MainWindow::DeleteSelectedShape() {
-    if (selectedShape_ < 0 || editingText_) return;
-    doc_.RemoveShape(selectedShape_);   // 内部会触发 onChanged → 形状层重绘
+    if (drag_.selected < 0 || text_.editing) return;
+    sc::RemoveShapeAt(drag_, doc_, drag_.selected);   // 内部收掉过期索引 + 触发形状层重绘
     ClearShapeSelection();
 }
 
 void MainWindow::CommitShapeEdit() {
-    if (shapeChanged_) doc_.Commit();
-    shapeChanged_ = false;
-    extendTrail_.clear();
+    sc::EndShapeDrag(drag_, doc_);
     RefreshShapes();
     UpdateShapeOverlay();
-}
-
-void MainWindow::SetPickerCaptureVisible(bool visible) {
-    if (pickerCaptureVisible_ == visible) return;
-    pickerCaptureVisible_ = visible;
-    // 主窗口构造时 excludeFromCapture = true（WDA_EXCLUDEFROMCAPTURE），整窗
-    // 不进任何屏幕捕获；取景窗是窗口内元素，一并被排除。显示取景窗期间放开
-    // 排除，PrintScreen 就能拍到取景窗（此时窗口画面 = 整屏截图 + 取景窗）。
-    SetExcludeFromCapture(!visible);
 }
 
 void MainWindow::RefreshWinRects() {
@@ -603,7 +559,6 @@ void MainWindow::FinishSelection() {
     stage_ = Stage::Marking;
     // 选区动作结束：取景框用不到了，整个销毁（RemoveChild 帧末延迟 delete，
     // 连同放大镜纹理一起释放）。主窗口一生只框选一次，不需要再造。
-    SetPickerCaptureVisible(false);
     if (picker_) {
         canvas_->RemoveChild(picker_);
         picker_ = nullptr;
@@ -634,90 +589,106 @@ void MainWindow::ShowToolbar() {
     LayoutToolbar();
 }
 
+// 拖拽选区（移动 / 缩放）开始：工具栏整个让路。子工具栏连带收起、工具复位
+// —— 抬起后只回来主工具栏，让用户重新选工具。
+void MainWindow::HideToolbarForSelDrag() {
+    if (!toolbar_ || dui::ResolveProperty(toolbar_, dui::Prop::Visible).u == 0) return;
+    toolbar_->SetShown(false);
+    toolbar_->SetTool(sc::Tool::None);          // 清掉主工具栏的按钮选中高亮
+    if (subToolbar_) subToolbar_->SetTool(sc::Tool::None);
+    tool_ = sc::Tool::None;
+    tbMeasureValid_ = false;   // showSub 随 tool_ 变了，测量缓存作废
+}
+
+// 工具栏尺寸只随 (DPI 缩放, 当前工具) 变，工作区只随 (DPI 缩放, 窗口矩形) 变；
+// 拖选区时两者都不变，缓存后每个鼠标事件不再递归测量工具栏子树 / 查显示器。
+void MainWindow::EnsureToolbarLayoutInputs(float s) {
+    if (!tbMeasureValid_ || tbMeasureScale_ != s || tbMeasureTool_ != tool_) {
+        tbMsz_ = toolbar_ ? toolbar_->MeasuredSize(s) : dui::Vec2{ 0.f, 0.f };
+        const bool showSub = subToolbar_ && tool_ != sc::Tool::None;
+        tbSsz_ = showSub ? subToolbar_->MeasuredSize(s) : dui::Vec2{ 0.f, 0.f };
+        tbMeasureScale_ = s;
+        tbMeasureTool_ = tool_;
+        tbMeasureValid_ = true;
+    }
+    const dui::Rect winPx = BoundsPx();
+    if (!tbWaValid_ || tbWaScale_ != s || tbWaWinPx_.x != winPx.x || tbWaWinPx_.y != winPx.y ||
+        tbWaWinPx_.w != winPx.w || tbWaWinPx_.h != winPx.h) {
+        const dui::Rect wa = dui::Screen::FromWindow(*this).workAreaPx;
+        tbWaDip_ = dui::Rect{ (wa.x - winPx.x) / s, (wa.y - winPx.y) / s, wa.w / s, wa.h / s };
+        tbWaScale_ = s;
+        tbWaWinPx_ = winPx;
+        tbWaValid_ = true;
+    }
+}
+
 void MainWindow::LayoutToolbar() {
     if (!toolbar_) return;
     const float s = Scale();
-    const auto msz = toolbar_->MeasuredSize(s);
+    EnsureToolbarLayoutInputs(s);
+    const dui::Vec2 msz = tbMsz_;
     const bool showSub = subToolbar_ && tool_ != sc::Tool::None;
-    const auto ssz = showSub ? subToolbar_->MeasuredSize(s) : dui::Vec2{ 0.f, 0.f };
+    const dui::Vec2 ssz = tbSsz_;
     const float gap = 2.f, outside = 5.f;   // 原项目 mainGap=2、工具栏离选区 5
     const float groupH = msz.y + (showSub ? gap + ssz.y : 0.f);
-    const dui::Rect winPx = BoundsPx();
-    const dui::Rect wa = dui::Screen::FromWindow(*this).workAreaPx;
-    const dui::Rect waDip{ (wa.x - winPx.x) / s, (wa.y - winPx.y) / s, wa.w / s, wa.h / s };
+    const dui::Rect waDip = tbWaDip_;
     float y;
-    if (selDip_.Bottom() + outside + groupH <= waDip.Bottom())
-        y = selDip_.Bottom() + outside;
-    else if (selDip_.y - outside - groupH >= waDip.y)
-        y = selDip_.y - outside - groupH;
-    else
-        y = selDip_.Bottom() - groupH;
     float x = selDip_.Right() - msz.x;
-    x = std::clamp(x, waDip.x, waDip.Right() - msz.x);
-    y = std::clamp(y, waDip.y, waDip.Bottom() - groupH);
-    toolbar_->SetPlace(x, y);
+    if (selDip_.Bottom() + outside + groupH <= waDip.Bottom()) {
+        y = selDip_.Bottom() + outside;
+        x = std::clamp(x, waDip.x, waDip.Right() - msz.x);
+        y = std::clamp(y, waDip.y, waDip.Bottom() - groupH);
+    } else if (selDip_.y - outside - groupH >= waDip.y) {
+        y = selDip_.y - outside - groupH;
+        x = std::clamp(x, waDip.x, waDip.Right() - msz.x);
+        y = std::clamp(y, waDip.y, waDip.Bottom() - groupH);
+    } else {
+        // 选区上下都贴屏幕边缘，工具栏叠在选区右下角：右/下各留 4 DIP 间隙，
+        // 不再按工作区让出任务栏高度。
+        const float inset = 4.f;
+        x = selDip_.Right() - inset - msz.x;
+        y = selDip_.Bottom() - inset - groupH;
+    }
+    if (!tbPlaceValid_ || tbPlaceDip_.x != x || tbPlaceDip_.y != y) {
+        toolbar_->SetPlace(x, y);
+        tbPlaceDip_ = dui::Vec2{ x, y };
+        tbPlaceValid_ = true;
+    }
     if (!showSub) return;
     float subX = x;
     if (tool_ == sc::Tool::Mosaic || tool_ == sc::Tool::Eraser)
         subX = x + toolbar_->ToolCenterOffsetDip(tool_, s) - ssz.x / 2.f;
     subX = std::clamp(subX, waDip.x, waDip.Right() - ssz.x);
-    subToolbar_->SetAnchor(subX, y + msz.y + gap);
+    const dui::Vec2 anchor{ subX, y + msz.y + gap };
+    if (!subAnchorValid_ || subAnchorDip_.x != anchor.x || subAnchorDip_.y != anchor.y) {
+        subToolbar_->SetAnchor(anchor.x, anchor.y);
+        subAnchorDip_ = anchor;
+        subAnchorValid_ = true;
+    }
 }
 
-void MainWindow::ApplyToolStyle(sc::Shape& shape) const {
-    if (!subToolbar_) return;
-    const ToolStyle st = subToolbar_->Style();
-    shape.color = st.color;
-    shape.width = ToolValuePx(st.width, Scale());
-    shape.filled = st.toggle;
-}
-
-// 马赛克 / 橡皮擦有"矩形"与"涂抹"两态（目标项目 ScreenCapture 的
-// isMosaicRect / isEraserRect）：工具栏开关开着 = 矩形，关着 = 涂抹（默认）。
-bool MainWindow::StrokeMode() const {
-    if (!sc::IsStrokeTool(tool_)) return false;
-    if (subToolbar_ == nullptr) return true;
-    return !subToolbar_->Style().toggle;
+const ToolStyle* MainWindow::ToolStyleOrNull() const {
+    if (!subToolbar_) return nullptr;
+    styleCache_ = subToolbar_->Style();
+    return &styleCache_;
 }
 
 void MainWindow::CopyColor(bool hex, bool rgb, bool cmyk) {
     const auto p = CursorImagePt();
     auto [r, g, b] = screen_.GetRGB(int(p.x), int(p.y));
-    dui::String out;
-    if (hex) {
-        wchar_t buf[16]; swprintf_s(buf, L"%02X%02X%02X", r, g, b); out = buf;
-    } else if (rgb) {
-        wchar_t buf[32]; swprintf_s(buf, L"rgb(%d,%d,%d)", r, g, b); out = buf;
-    } else if (cmyk) {
-        const double rr = r / 255.0, gg = g / 255.0, bb = b / 255.0;
-        const double k = 1.0 - std::max({ rr, gg, bb });
-        int c = 0, m = 0, y = 0;
-        if (k < 1.0) {
-            c = int(std::lround((1 - rr - k) / (1 - k) * 100));
-            m = int(std::lround((1 - gg - k) / (1 - k) * 100));
-            y = int(std::lround((1 - bb - k) / (1 - k) * 100));
-        }
-        wchar_t buf[48];
-        swprintf_s(buf, L"cmyk(%d,%d,%d,%d)", c, m, y, int(std::lround(k * 100)));
-        out = buf;
-    }
-    if (!out.empty()) dui::Clipboard::WriteText(out);
-    sc::SetExitCode(hex ? sc::kExitCopyHex : rgb ? sc::kExitCopyRgb : sc::kExitCopyCmyk);
+    sc::CopyColorText(r, g, b, hex, rgb, cmyk);
     // 取色完成即退出：与复制图片 / 保存一致，复制颜色后立即关闭（无钉窗则退出进程）。
     Close();
 }
 
 void MainWindow::CopyMousePos() {
-    POINT cur{}; ::GetCursorPos(&cur);
-    wchar_t buf[32]; swprintf_s(buf, L"%ld,%ld", cur.x, cur.y);
-    dui::Clipboard::WriteText(buf);
-    sc::SetExitCode(sc::kExitCopyMousePos);
+    sc::CopyMousePosText();
     Close();
 }
 
 void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
     if (stage_ == Stage::Selecting) {
-        if (picker_) { picker_->Hide(); SetPickerCaptureVisible(false); }
+        if (picker_) picker_->Hide();
         if (e.button == dui::PointerButton::Right) { sc::SetExitCode(sc::kExitRightClick); Close(); return; }
         // 按下不立刻清空选区：按落点处命中的窗口高亮矩形作为候选 —— 直接松开
         // 就是"单击选中该窗口"，按住拖动超过 3 DIP 才切换为自由框选。
@@ -734,19 +705,13 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
 
     // 结束编辑的那次点击只收尾（原项目 ShapeText::mouseDown 的"点框外 = 结束编辑"）：
     // blur 在指针派发前就完成了提交，靠提交时间戳识别这次点击，不再新建文本 / 开笔。
-    if (::GetTickCount64() - textCommitTick_ < 100) { e.handled = true; return; }
+    if (::GetTickCount64() - text_.commitTick < 100) { e.handled = true; return; }
 
     // 已选中形状的把手优先于选区把手。
-    if (selectedShape_ >= 0 && tool_ == sc::Tool::None && shapeOverlay_) {
+    if (drag_.selected >= 0 && tool_ == sc::Tool::None && shapeOverlay_) {
         const int h = shapeOverlay_->HitHandle(e.pos, 7.f);
         if (h >= 0) {
-            resizingShape_ = true;
-            shapeDragHandle_ = h;
-            extendTrail_.clear();      // 新一轮端点拖拽：延伸轨迹从头记
-            shapeChanged_ = false;
-            shapeDownLocal = e.pos;
-            shapeBackup_ = doc_.shapes[selectedShape_];
-            shapeDownBounds = shapeBackup_.Bounds();
+            sc::BeginShapeResize(drag_, drag_.selected, h, doc_.shapes, e.pos);
             e.handled = true;
             return;
         }
@@ -757,6 +722,7 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
     if (h >= 0) {
         drawing_ = false;
         ClearShapeSelection();
+        HideToolbarForSelDrag();   // 拖拽选区期间工具栏让路，抬起再回来
         downSelDip = selDip_;
         downLocal = e.pos;
         resizingSel_ = true;
@@ -766,24 +732,20 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
     }
 
     if (tool_ == sc::Tool::None) {
-        const int idx = HitShape(e.pos);
+        const int idx = sc::HitShapeAt(doc_.shapes, ShapeXform(), e.pos);
         if (idx >= 0) {
             const ULONGLONG now = ::GetTickCount64();
-            const bool dblClick = (lastShapeDownIdx_ == idx && now - lastShapeDownTick_ < 400);
-            lastShapeDownTick_ = now;
-            lastShapeDownIdx_ = idx;
-            selectedShape_ = idx;
+            const bool dblClick = (drag_.lastDownIdx == idx && now - drag_.lastDownTick < 400);
+            drag_.lastDownTick = now;
+            drag_.lastDownIdx = idx;
+            drag_.selected = idx;
             if (dblClick && (doc_.shapes[idx].tool == sc::Tool::Text ||
                              doc_.shapes[idx].tool == sc::Tool::Number)) {
                 StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx, e.pos);
                 e.handled = true;
                 return;
             }
-            movingShape_ = true;
-            shapeChanged_ = false;
-            shapeDownLocal = e.pos;
-            shapeBackup_ = doc_.shapes[idx];
-            shapeDownBounds = shapeBackup_.Bounds();
+            sc::BeginShapeMove(drag_, idx, doc_.shapes, e.pos);
             UpdateShapeOverlay();
             e.handled = true;
             return;
@@ -791,6 +753,7 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
         ClearShapeSelection();
         if (e.pos.x >= selDip_.x && e.pos.x <= selDip_.Right() &&
             e.pos.y >= selDip_.y && e.pos.y <= selDip_.Bottom()) {
+            HideToolbarForSelDrag();   // 拖拽选区期间工具栏让路，抬起再回来
             movingSel_ = true;
             downSelDip = selDip_;
             downLocal = e.pos;
@@ -803,66 +766,51 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
     // HitPath 只认边框/笔画带，粗笔画内部让给了"再画新的一笔"；文本工具的
     // 已提交文本命中在下面 tool_ == Text 分支单独处理（框内再编辑 / 边缘带拖动）。
     if (tool_ != sc::Tool::Text) {
-        const int idx0 = hoverShape_ >= 0 && hoverShape_ < static_cast<int>(doc_.shapes.size())
-                             ? hoverShape_ : HitShapePath(e.pos);
+        const int idx0 = drag_.hover >= 0 && drag_.hover < static_cast<int>(doc_.shapes.size())
+                             ? drag_.hover : sc::HitShapePathAt(doc_.shapes, ShapeXform(), e.pos, Scale());
         if (idx0 >= 0) {
-            // 悬停夹点上按下 = 调尺寸（与无工具模式同一条 resizingShape_ 流程）。
+            // 悬停夹点上按下 = 调尺寸（与无工具模式同一条 drag_.resizing 流程）。
             // 只在悬停态已建立时判夹点，保证 selDip 与悬停元素对应。
-            if (shapeOverlay_ && hoverShape_ == idx0) {
+            if (shapeOverlay_ && drag_.hover == idx0) {
                 const int hh = shapeOverlay_->HitHandle(e.pos, 7.f);
                 if (hh >= 0) {
-                    hoverShape_ = idx0;
-                    selectedShape_ = idx0;
-                    resizingShape_ = true;
-                    shapeDragHandle_ = hh;
-                    extendTrail_.clear();  // 新一轮端点拖拽：延伸轨迹从头记
-                    shapeChanged_ = false;
-                    shapeDownLocal = e.pos;
-                    shapeBackup_ = doc_.shapes[idx0];
-                    shapeDownBounds = shapeBackup_.Bounds();
+                    drag_.hover = idx0;
+                    sc::BeginShapeResize(drag_, idx0, hh, doc_.shapes, e.pos);
                     e.handled = true;
                     return;
                 }
             }
             const ULONGLONG now = ::GetTickCount64();
-            const bool dblClick = (lastShapeDownIdx_ == idx0 && now - lastShapeDownTick_ < 400);
-            lastShapeDownTick_ = now;
-            lastShapeDownIdx_ = idx0;
-            hoverShape_ = idx0;
-            selectedShape_ = idx0;
+            const bool dblClick = (drag_.lastDownIdx == idx0 && now - drag_.lastDownTick < 400);
+            drag_.lastDownTick = now;
+            drag_.lastDownIdx = idx0;
+            drag_.hover = idx0;
+            drag_.selected = idx0;
             if (dblClick && (doc_.shapes[idx0].tool == sc::Tool::Text ||
                              doc_.shapes[idx0].tool == sc::Tool::Number)) {
                 StartTextInput({ float(doc_.shapes[idx0].x0), float(doc_.shapes[idx0].y0) }, idx0, e.pos);
                 e.handled = true;
                 return;
             }
-            movingShape_ = true;
-            shapeChanged_ = false;
-            shapeDownLocal = e.pos;
-            shapeBackup_ = doc_.shapes[idx0];
-            shapeDownBounds = shapeBackup_.Bounds();
+            sc::BeginShapeMove(drag_, idx0, doc_.shapes, e.pos);
             UpdateShapeOverlay();
             e.handled = true;
             return;
         }
     }
     ClearShapeSelection();
-    const auto ip = ClientToImage(e.pos, Scale());
-    const auto sp = SelPx();
+    // 落点换算成形状坐标（含拖选区期间的累计偏移，与命中/夹点同一口径）。
+    const dui::Vec2 lp = ShapeXform().ToShapePx(e.pos);
     if (tool_ == sc::Tool::Text) {
         // 原项目 WinPin::onDown：hover 命中已有形状时点击归形状 —— 框内 = 再编辑
         // （ShapeText::mouseDown hoverDraggerIndex==1），边缘带 = 拖动移动（==8）；
         // 都没命中才落一个新文本框。再编辑沿用现有 StartTextInput(existingShape)。
         bool onBorder = false;
-        const int idx = HitTextShape(e.pos, onBorder);
+        const int idx = sc::HitTextShapeAt(doc_.shapes, ShapeXform(), e.pos, Scale(), onBorder);
         if (idx >= 0) {
-            selectedShape_ = idx;
+            drag_.selected = idx;
             if (onBorder) {
-                movingShape_ = true;
-                shapeChanged_ = false;
-                shapeDownLocal = e.pos;
-                shapeBackup_ = doc_.shapes[idx];
-                shapeDownBounds = shapeBackup_.Bounds();
+                sc::BeginShapeMove(drag_, idx, doc_.shapes, e.pos);
                 UpdateShapeOverlay();
             } else {
                 StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx, e.pos);
@@ -870,29 +818,14 @@ void MainWindow::OnCanvasDown(dui::PointerEvent& e) {
             e.handled = true;
             return;
         }
-        StartTextInput({ ip.x - sp.x, ip.y - sp.y });
+        StartTextInput(lp);
         e.handled = true;
         return;
     }
     drawing_ = true;
-    draft_ = sc::Shape{};
-    draft_.tool = tool_;
-    ApplyToolStyle(draft_);
-    draft_.x0 = draft_.x1 = int(ip.x - sp.x);
-    draft_.y0 = draft_.y1 = int(ip.y - sp.y);
-    if (tool_ == sc::Tool::Number) draft_.number = ++doc_.numberCounter;
-    if (tool_ == sc::Tool::Curve) draft_.pts.push_back({ ip.x - sp.x, ip.y - sp.y });
-    else if (tool_ == sc::Tool::Line) {
-        // 线条：默认自由路径 → 先落起点，沿途追加点；按住 Shift 才是直线。
-        draft_.pts.push_back({ ip.x - sp.x, ip.y - sp.y });
-    }
-    else if (StrokeMode()) {
-        // 涂抹笔画：按下先落一个点；按住 Shift 时补第二个点
-        // （直线模式：末点跟着鼠标走，见目标项目 ShapeMosaic::mouseDown）。
-        draft_.pts.push_back({ ip.x - sp.x, ip.y - sp.y });
-        if ((::GetKeyState(VK_SHIFT) & 0x8000) != 0)
-            draft_.pts.push_back({ ip.x - sp.x, ip.y - sp.y });
-    }
+    sc::BeginDraft(draft_, tool_, ToolStyleOrNull(), Scale(), doc_.numberCounter, lp,
+                   sc::StrokeModeFor(tool_, ToolStyleOrNull()),
+                   (::GetKeyState(VK_SHIFT) & 0x8000) != 0);
     // 草稿交给形状层：拖拽过程中的实时预览由 GPU 画
     if (shapeLayer_) shapeLayer_->SetDraft(&draft_);
     RefreshShapes();   // 草稿是马赛克 → 生成它的下垫采样纹理
@@ -906,7 +839,6 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
             picker_->Update(screen_, int(p.x), int(p.y), Scale());
             POINT cur{}; ::GetCursorPos(&cur);
             picker_->Follow(cur.x, cur.y, dui::Screen::VirtualBounds(), Scale());
-            SetPickerCaptureVisible(true);
         }
         if (!selecting_) {
             UpdateHoverWindow(e.pos);   // 悬停：高亮鼠标下的窗口区域（遮罩挖空 + 蓝框）
@@ -928,44 +860,16 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
     }
 
     UpdateCursor(e.pos);
-    if (movingShape_) {
-        const float s = Scale();
-        const int dx = int(std::lround((e.pos.x - shapeDownLocal.x) * s));
-        const int dy = int(std::lround((e.pos.y - shapeDownLocal.y) * s));
-        shapeChanged_ = shapeChanged_ || dx != 0 || dy != 0;
-        doc_.shapes[selectedShape_] = shapeBackup_;
-        doc_.shapes[selectedShape_].Move(dx, dy);
+    if (drag_.moving) {
+        sc::DragShapeMove(drag_, doc_.shapes, ShapeXform(), e.pos);
         RefreshShapes();
         UpdateShapeOverlay();
         e.handled = true;
         return;
     }
-    if (resizingShape_) {
-        const float s = Scale();
-        if (!sc::BoxResizeShape(shapeBackup_)) {
-            // 端点/圆心拖拽：直接改锚点（图像像素），与钉图窗口共用 sc::DragShapeAnchor
-            //（箭头/直线改起终点、涂抹改笔画首尾、序号挪圆心/转向/改半径）。
-            doc_.shapes[selectedShape_] = shapeBackup_;
-            auto& sh = doc_.shapes[selectedShape_];
-            const auto ip = ClientToImage(e.pos, s);
-            const auto sp = SelPx();
-            const float px = ip.x - sp.x, py = ip.y - sp.y;
-            const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            sc::DragShapeAnchor(sh, shapeBackup_, shapeDragHandle_, { px, py },
-                                extendTrail_, shift);
-            shapeChanged_ = true;
-            RefreshShapes();
-            UpdateShapeOverlay();
-            e.handled = true;
-            return;
-        }
-        const dui::Rect r = ResizeRectByHandle(
-            { shapeDownBounds.x / s, shapeDownBounds.y / s,
-              shapeDownBounds.w / s, shapeDownBounds.h / s },
-            shapeDragHandle_, e.pos.x - shapeDownLocal.x, e.pos.y - shapeDownLocal.y, 6.f);
-        shapeChanged_ = true;
-        doc_.shapes[selectedShape_] = shapeBackup_;
-        doc_.shapes[selectedShape_].ResizeFromBounds(shapeDownBounds, ClientToImageRect(r, s));
+    if (drag_.resizing) {
+        sc::DragShapeResize(drag_, doc_.shapes, ShapeXform(), e.pos,
+                            (::GetKeyState(VK_SHIFT) & 0x8000) != 0);
         RefreshShapes();
         UpdateShapeOverlay();
         e.handled = true;
@@ -978,10 +882,10 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
         r.y = std::clamp(r.y + (e.pos.y - downLocal.y), 0.f, std::max(0.f, cs.y - r.h));
         selDip_ = r;
         UpdateSelDip();
-        // 选区平移 → 形状按原点差反向平移，屏幕位置不动（马赛克路径不跟着跑）。
-        RebaseShapesToSelection(SelPx());
+        // 选区平移 → 形状屏幕位置不动（马赛克路径不跟着跑）：不在每帧平移 doc_
+        // 里的形状，只由 ShapeShiftPx（= shapeAnchorPx_ - SelPx()）把累计偏移喂给
+        // 显示/命中换算，松手在 OnCanvasUp 一次性应用到形状。
         PreviewSelectionCrop();
-        LayoutToolbar();
         e.handled = true;
         return;
     }
@@ -989,10 +893,9 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
         selDip_ = ResizeRectByHandle(downSelDip, dragHandle_,
                                      e.pos.x - downLocal.x, e.pos.y - downLocal.y, 8.f);
         UpdateSelDip();
-        // 同上：选区缩放（原点变了）→ 形状按原点差反向平移，屏幕位置不动。
-        RebaseShapesToSelection(SelPx());
+        // 同上：选区缩放（原点变了）→ 形状坐标不动，靠 ShapeShiftPx 显示，
+        // 松手一次性平移。
         PreviewSelectionCrop();
-        LayoutToolbar();
         e.handled = true;
         return;
     }
@@ -1000,51 +903,9 @@ void MainWindow::OnCanvasMove(dui::PointerEvent& e) {
         UpdateHover(e.pos);   // 空闲移动：悬停判定（夹点 / 滚轮可调 / 按下可拖）
         return;
     }
-    const auto ip = ClientToImage(e.pos, Scale());
-    const auto sp = SelPx();
-    draft_.x1 = int(ip.x - sp.x);
-    draft_.y1 = int(ip.y - sp.y);
-    const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    const bool stroke = StrokeMode();
-    if (shift && !stroke) {
-        if (draft_.tool == sc::Tool::Rect || draft_.tool == sc::Tool::Ellipse ||
-            draft_.tool == sc::Tool::Mosaic || draft_.tool == sc::Tool::Eraser) {
-            const int side = std::max(std::abs(draft_.x1 - draft_.x0), std::abs(draft_.y1 - draft_.y0));
-            draft_.x1 = draft_.x0 + (draft_.x1 >= draft_.x0 ? side : -side);
-            draft_.y1 = draft_.y0 + (draft_.y1 >= draft_.y0 ? side : -side);
-        } else if (draft_.tool == sc::Tool::Arrow) {
-            // 箭头 + Shift = 水平/垂直（线条的 Shift 改成"画直线"，不再轴对齐）
-            if (std::abs(draft_.x1 - draft_.x0) >= std::abs(draft_.y1 - draft_.y0))
-                draft_.y1 = draft_.y0;
-            else
-                draft_.x1 = draft_.x0;
-        }
-    }
-    if (draft_.tool == sc::Tool::Line) {
-        // 线条：默认自由路径（沿途追加点）；按住 Shift = 从起点到当前点的一条直线。
-        const dui::Vec2 cur{ ip.x - sp.x, ip.y - sp.y };
-        if (draft_.pts.empty()) draft_.pts.push_back(cur);
-        if (shift) {
-            draft_.pts = { draft_.pts.front(), cur };
-        } else {
-            draft_.pts.push_back(cur);
-        }
-        // 端点字段镜像（夹点、命中、包围盒都按起终点读）
-        draft_.x0 = int(std::lround(draft_.pts.front().x));
-        draft_.y0 = int(std::lround(draft_.pts.front().y));
-        draft_.x1 = int(std::lround(draft_.pts.back().x));
-        draft_.y1 = int(std::lround(draft_.pts.back().y));
-    }
-    else if (draft_.tool == sc::Tool::Curve) draft_.pts.push_back({ ip.x - sp.x, ip.y - sp.y });
-    else if (stroke) {
-        // 涂抹笔画：Shift 按住时不追加点，改为拖动末点 → 一条直线；
-        // 松开 Shift 就是自由涂抹（目标项目 ShapeMosaic::mouseDrag 同款）。
-        if (shift) {
-            if (!draft_.pts.empty()) draft_.pts.back() = { ip.x - sp.x, ip.y - sp.y };
-        } else {
-            draft_.pts.push_back({ ip.x - sp.x, ip.y - sp.y });
-        }
-    }
+    sc::UpdateDraft(draft_, ShapeXform().ToShapePx(e.pos),
+                    (::GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                    sc::StrokeModeFor(tool_, ToolStyleOrNull()));
     // 实时预览：形状层画"已确定形状 + 当前草稿"
     RefreshShapes();
     e.handled = true;
@@ -1061,37 +922,32 @@ void MainWindow::OnCanvasUp(dui::PointerEvent& e) {
         e.handled = true;
         return;
     }
-    if (movingShape_ || resizingShape_) {
-        movingShape_ = resizingShape_ = false;
-        CommitShapeEdit();
+    if (drag_.moving || drag_.resizing) {
+        CommitShapeEdit();   // 内部 sc::EndShapeDrag 收尾拖拽状态并记撤销
         e.handled = true;
         return;
     }
     if (movingSel_ || resizingSel_) {
         movingSel_ = resizingSel_ = false;
         dragHandle_ = -1;
-        RebaseDoc(doc_, screen_, SelPx());   // 底图按新选区重裁（形状已实时平移过）
+        // 拖选区期间形状没有逐帧平移，只把累计偏移记在 ShapeShiftPx；这里一次性
+        // 应用（形状坐标回到新选区坐标系，屏幕绝对位置不变）。
+        RebaseShapesToSelection(SelPx());
+        RebaseDoc(doc_, screen_, SelPx());   // 底图按新选区重裁
         RefreshBase();       // 底图重裁了 → 重新上传原图 + 形状层换纹理
         RefreshShapes();
-        LayoutToolbar();
+        ShowToolbar();       // 选区动作结束：主工具栏回来（工具已复位，无子工具栏）
         e.handled = true;
         return;
     }
     if (!drawing_) return;
     drawing_ = false;
-    const bool valid = draft_.tool == sc::Tool::Number ||
-                       (sc::IsStrokeShape(draft_) ? draft_.pts.size() >= 2
-                                                 : (std::abs(draft_.x1 - draft_.x0) +
-                                                    std::abs(draft_.y1 - draft_.y0) > 2)) ||
-                       (draft_.tool == sc::Tool::Curve && draft_.pts.size() >= 2) ||
-                       // 线条：自由路径（可能首尾重合，如画个圈）→ 按点数判有效
-                       (draft_.tool == sc::Tool::Line && draft_.pts.size() >= 2);
-    if (valid) {
+    if (sc::DraftIsValid(draft_)) {
         doc_.AddShape(draft_);   // 内部触发 onChanged → 形状层重绘
         // 松手即悬停：夹点立刻出现在新元素上，滚轮接着调尺寸（原项目同款）
-        hoverShape_ = static_cast<int>(doc_.shapes.size()) - 1;
+        drag_.hover = static_cast<int>(doc_.shapes.size()) - 1;
     } else {
-        hoverShape_ = -1;
+        drag_.hover = -1;
     }
     if (shapeLayer_) shapeLayer_->SetDraft(nullptr);   // 草稿收尾：不再作为草稿绘制
     RefreshShapes();
@@ -1125,14 +981,15 @@ bool MainWindow::OnKey(dui::KeyEvent& e) {
     }
     if (!e.ctrl) {
         if (e.key == VK_ESCAPE) { sc::SetExitCode(sc::kExitEscape); Close(); return true; }
-        if ((e.key == VK_DELETE || e.key == VK_BACK) && selectedShape_ >= 0) {
+        if ((e.key == VK_DELETE || e.key == VK_BACK) && drag_.selected >= 0) {
             DeleteSelectedShape();
             return true;
         }
-        if ((e.key == VK_DELETE || e.key == VK_BACK) && hoverShape_ >= 0) {
-            // 没有选中但有悬停：删悬停元素（原项目 History::removeHoverShape）
-            doc_.RemoveShape(hoverShape_);
-            hoverShape_ = -1;
+        if ((e.key == VK_DELETE || e.key == VK_BACK) && drag_.hover >= 0) {
+            // 没有选中但有悬停：删悬停元素（原项目 History::removeHoverShape）。
+            // 走 sc::RemoveShapeAt 而不是裸 doc_.RemoveShape：删掉这条后 selected
+            // 可能还指着后面某条（列表长度 -1，它已越界或指向了另一条），必须一起收掉。
+            sc::RemoveShapeAt(drag_, doc_, drag_.hover);
             UpdateShapeOverlay();
             return true;
         }
@@ -1155,265 +1012,29 @@ bool MainWindow::OnKey(dui::KeyEvent& e) {
     return false;
 }
 
+// 文本 / 序号编辑：全部委托公共层 sc::StartTextEdit / sc::CommitTextEdit /
+// sc::TextEditorEdgeDown（两个窗口同一份实现），这里只提供坐标换算、界面元素
+// （Root / canvas_ / shapeLayer_）与收尾刷新。
 void MainWindow::StartTextInput(dui::Vec2 posImg, int existingShape, dui::Vec2 clickDip) {
-    CommitTextInput();              // 已有编辑器开着就先落账（正常流程到不了这）
-    editingText_ = true;
-    editingShape_ = existingShape;
-    textPosImg_ = posImg;
-    const float s = Scale();
-    // 形状坐标（相对选区左上角）→ 客户区 DIP：除以缩放后必须加上选区自身偏移
-    // selDip_（与 ShapeDraggersDip 等换算同一口径），漏加会让编辑框整体跑偏。
-    const dui::Vec2 pos{ selDip_.x + posImg.x / s, selDip_.y + posImg.y / s };
-    dui::Color color = 0xFFFFFFFF;
-    float fsDip = 18.f;             // 编辑框字号是 DIP：图像像素值要除回缩放，别二次放大
-    bool isNumber = false;
-    dui::String text;
-    if (existingShape >= 0 && existingShape < static_cast<int>(doc_.shapes.size())) {
-        const auto& sh = doc_.shapes[existingShape];
-        isNumber = sh.tool == sc::Tool::Number;
-        color = sh.color;
-        fsDip = float(std::max(10, sh.width)) / s;
-        if (isNumber) { wchar_t nb[16]; swprintf_s(nb, L"%d", sh.number); text = nb; }
-        else text = sh.text;
-    } else if (subToolbar_) {
-        const ToolStyle st = subToolbar_->Style();
-        color = st.color;
-        fsDip = float(st.width);    // 滑块值本来就是逻辑像素
-    }
-    // 按需创建（对齐原项目 Ling TextBox 的语义，但每次新建+销毁，状态零残留）：
-    //   文本 = 多行 TextArea —— 回车换行（原项目 TextBox.cpp VK_RETURN → insertText("\n")），
-    //          点框外 / Esc / 窗口失焦提交（失焦 → OnBlur 统一收口）；
-    //   序号 = 单行 TextBox —— 回车提交。
-    // 提交时序号解析失败保持原值；文本清空提交 = 删形状（原项目"空文本不留痕"）。
-    dui::TextBox* box = nullptr;
-    if (isNumber) {
-        auto* tb = Root()->AddChild<dui::TextBox>(NumberEditorStyle(pos, fsDip, color));
-        tb->SetText(text);
-        tb->OnSubmit([this] { CommitTextInput(); });
-        tb->OnBlur([this] { CommitTextInput(); });
-        tb->OnKeyDown([this](dui::KeyEvent& e) {
-            if (e.key != VK_ESCAPE || e.ctrl || e.alt) return;
-            e.handled = true;
-            dui::SetFocus(canvas_);     // 失焦 → OnBlur → 提交
-        });
-        textEditor_ = tb;
-        textReader_ = [tb] { return tb->GetText(); };
-        box = tb;
-    } else {
-        // 多行编辑框带 Padding(上下3/左右6)：框锚点 = 文字原点 − padding，编辑态
-        // 文字仍从 textPosImg_/形状 (x0,y0) 起画，与提交态 DrawTextRun 一致。
-        auto* ta = Root()->AddChild<dui::TextArea>(
-            TextEditorStyle(dui::Vec2{ pos.x - 6.f, pos.y - 3.f }, fsDip, color));
-        ta->SetText(text);
-        ta->OnBlur([this] { CommitTextInput(); });
-        ta->OnKeyDown([this](dui::KeyEvent& e) {
-            if (e.key != VK_ESCAPE || e.ctrl || e.alt) return;
-            e.handled = true;
-            dui::SetFocus(canvas_);     // 失焦 → OnBlur → 提交
-        });
-        // Tunnel 相位抢在 TextBox 光标定位之前：压在编辑框边缘带 = 提交并转入
-        // 拖动移动（原项目 ShapeText::mouseDown hoverDraggerIndex==8）。
-        ta->OnPointerDown([this](dui::PointerEvent& e) { OnTextEditorDown(e); },
-                          dui::Phase::Tunnel);
-        // 边缘带悬停光标 = 可拖动（原项目 ShapeText::setCursor IDC_SIZEALL）；
-        // 框内照常文本光标。
-        ta->OnPointerMove([ta](dui::PointerEvent& e) {
-            const dui::Rect b = ta->Bounds();
-            constexpr float kBand = 5.f;
-            const bool nearEdge = e.pos.x <= b.x + kBand || e.pos.x >= b.Right() - kBand ||
-                                  e.pos.y <= b.y + kBand || e.pos.y >= b.Bottom() - kBand;
-            ta->Set(dui::Prop::Cursor, nearEdge ? dui::Cursor::SizeAll : dui::Cursor::IBeam);
-        });
-        textEditor_ = ta;
-        textReader_ = [ta] { return ta->GetText(); };
-        box = ta;
-    }
-    dui::SetFocus(textEditor_);
-    // 再编辑：光标落在鼠标点击处（点击事件落在画布上、新建的编辑器收不到，不设的
-    // 话取得焦点时默认落在文末）。排版未就绪时由 TextBox 记下坐标、首帧排版后落位。
-    if (existingShape >= 0 && box != nullptr && clickDip.x >= 0.f && clickDip.y >= 0.f) {
-        box->SetCaretFromPoint(clickDip);
-    }
-    // 再编辑期间画布上先"擦掉"该文本，由编辑器呈现（原项目 ShapeText::paint 的
-    // isEditing 分支）；序号编辑框叠在圆上，圆要留着。
-    if (shapeLayer_) {
-        shapeLayer_->SetEditingIndex(existingShape >= 0 && !isNumber ? existingShape : -1);
-    }
+    sc::StartTextEdit(text_, Root(), canvas_, doc_, ShapeXform(), Scale(),
+                      ToolStyleOrNull(), shapeLayer_, posImg, existingShape, clickDip,
+                      [this] { CommitTextInput(); },
+                      [this](dui::PointerEvent& e) { return OnTextEditorDown(e); });
 }
 
 // 编辑中压在多行编辑框边缘带：提交（文字画回画布）并转入拖动移动。
 // e.pos 是编辑器单元空间 = 客户区 DIP（编辑器无变换），与画布事件同一坐标系。
-void MainWindow::OnTextEditorDown(dui::PointerEvent& e) {
-    dui::Element* ed = textEditor_;
-    if (ed == nullptr) return;
-    const dui::Rect b = ed->Bounds();
-    constexpr float kBand = 5.f;   // 边缘带半宽（DIP），与 HitTextShape 同口径
-    const bool inBox = e.pos.x >= b.x - kBand && e.pos.x <= b.Right() + kBand &&
-                       e.pos.y >= b.y - kBand && e.pos.y <= b.Bottom() + kBand;
-    const bool nearEdge = e.pos.x <= b.x + kBand || e.pos.x >= b.Right() - kBand ||
-                          e.pos.y <= b.y + kBand || e.pos.y >= b.Bottom() - kBand;
-    if (!inBox || !nearEdge) return;    // 框内 / 框外：照常走文本编辑 / 失焦逻辑
-    e.handled = true;
-    const dui::Vec2 down = e.pos;       // 先抄坐标：提交会销毁编辑器（延迟到帧末）
-    const int editIdx = editingShape_;
-    const int preCount = static_cast<int>(doc_.shapes.size());
-    CommitTextInput();
-    // 再编辑 → 原索引；新建 → 提交时追加到末尾；空文本提交 = 删形状，没得拖。
-    int idx = editIdx;
-    if (idx < 0 && static_cast<int>(doc_.shapes.size()) > preCount)
-        idx = static_cast<int>(doc_.shapes.size()) - 1;
-    if (idx < 0 || idx >= static_cast<int>(doc_.shapes.size())) return;
-    selectedShape_ = idx;
-    movingShape_ = true;
-    shapeChanged_ = false;
-    shapeDownLocal = down;
-    shapeBackup_ = doc_.shapes[idx];
-    shapeDownBounds = shapeBackup_.Bounds();
+bool MainWindow::OnTextEditorDown(dui::PointerEvent& e) {
+    if (!sc::TextEditorEdgeDown(text_, e, doc_, [this] { CommitTextInput(); }, drag_)) return false;
     UpdateShapeOverlay();
+    return true;
 }
 
 // 提交：读回文字 → 生成/更新形状 → 失焦 + 销毁编辑器。
 // 触发源 = 编辑器 OnBlur（点框外 / Esc / 窗口失焦）与序号编辑器 OnSubmit（回车）。
-// textEditor_ 是重入闸：SetFocus 触发的 blur 会再次进本函数，此时直接短路。
 void MainWindow::CommitTextInput() {
-    if (textEditor_ == nullptr) return;
-    dui::Element* ed = textEditor_;
-    textEditor_ = nullptr;
-    const int idx = editingShape_;
-    editingText_ = false;
-    editingShape_ = -1;
-    textCommitTick_ = ::GetTickCount64();
-
-    const dui::String text = textReader_ ? textReader_() : dui::String();
-    textReader_ = nullptr;   // 闭包里的编辑器指针马上要延迟销毁，先摘掉防悬空
-
-    // 再编辑：序号按解析结果更新（失败保持原值）；文本空 = 删形状，非空 = 更新。
-    if (idx >= 0 && idx < static_cast<int>(doc_.shapes.size())) {
-        sc::Shape s = doc_.shapes[idx];
-        if (s.tool == sc::Tool::Number) {
-            int n = 0;
-            if (swscanf_s(text.c_str(), L"%d", &n) == 1 && n > 0 && n <= 9999) {
-                s.number = n;
-                doc_.ReplaceShape(idx, std::move(s));
-            }
-        } else if (!text.empty()) {
-            s.text = text;
-            doc_.ReplaceShape(idx, std::move(s));
-        } else {
-            doc_.RemoveShape(idx);   // 空文本不留痕（原项目 ShapeText::finishEdit 同款）
-        }
-    } else if (!text.empty()) {
-        sc::Shape s;
-        s.tool = sc::Tool::Text;
-        ApplyToolStyle(s);
-        s.x0 = s.x1 = int(textPosImg_.x);
-        s.y0 = s.y1 = int(textPosImg_.y);
-        s.text = text;
-        doc_.AddShape(std::move(s));
-    }
-
-    if (shapeLayer_) shapeLayer_->SetEditingIndex(-1);   // 编辑器收摊，文本画回画布
-    dui::SetFocus(canvas_);          // 触发编辑器 blur → OnBlur → 重入被闸短路
-    if (ed != nullptr && ed->Parent() != nullptr) Root()->RemoveChild(ed);  // 延迟到帧末销毁
-    RefreshShapes();
-    UpdateShapeOverlay();
-}
-
-// 自动化端到端测试钩子：按真实交互时序推进到"文本编辑中"（见 MainWindow.h 注释）。
-dui::Element* MainWindow::DriveTextTestForAutomation(bool typeText) {
-    // 1) 框选：按下 (500,400) → 拖到 (1100,800) → 抬起（FinishSelection 进 Marking）
-    dui::PointerEvent down{}, move{}, up{};
-    down.pos = dui::Vec2{ 500.f, 400.f };  down.button = dui::PointerButton::Left;
-    move.pos = dui::Vec2{ 1100.f, 800.f };
-    up.pos = dui::Vec2{ 1100.f, 800.f };   up.button = dui::PointerButton::Left;
-    OnCanvasDown(down);
-    OnCanvasMove(move);
-    OnCanvasUp(up);
-    // 2) 选中"文本"工具（对齐真实点击工具按钮后的状态）
-    tool_ = sc::Tool::Text;
-    if (toolbar_) toolbar_->SetTool(sc::Tool::Text);
-    if (subToolbar_) subToolbar_->SetTool(sc::Tool::Text);
-    ClearShapeSelection();
-    LayoutToolbar();
-    // 3) 选区内点击落文本框（真实路径：OnCanvasDown → StartTextInput）
-    dui::PointerEvent drop{};
-    drop.pos = dui::Vec2{ 700.f, 500.f };
-    drop.button = dui::PointerButton::Left;
-    OnCanvasDown(drop);
-    // 4) 打字（WM_CHAR 同路径）
-    if (typeText && textEditor_)
-        for (wchar_t ch : L"编辑ABC123") dui::DispatchChar(textEditor_, ch);
-    return textEditor_;
-}
-
-// 自动化端到端测试钩子（再编辑路径，见 MainWindow.h 注释）。
-dui::Element* MainWindow::DriveReeditTestForAutomation() {
-    if (textEditor_ == nullptr) return nullptr;
-    CommitTextInput();              // 文字画回画布（文本形状追加到末尾）
-    if (doc_.shapes.empty()) return nullptr;
-    const int idx = static_cast<int>(doc_.shapes.size()) - 1;
-    if (doc_.shapes[idx].tool != sc::Tool::Text) return nullptr;
-    StartTextInput({ float(doc_.shapes[idx].x0), float(doc_.shapes[idx].y0) }, idx);
-    return textEditor_;
-}
-
-// 自动化测试钩子（自由路径端点延伸，见 MainWindow.h 注释）。
-// 时序与真实交互一致：框选 → 选线条工具 → 画一条三段自由路径 → 悬停到路径
-// 端点（夹点出现）→ 在端点夹点按下 → 拖两段 → 抬起。
-// shift = true 时拖拽期间按住 Shift（端点直接跟到鼠标 = 直线）。
-// fromHead = true 拖首端（轨迹倒序前插）。
-int MainWindow::DrivePathExtendTestForAutomation(bool shift, bool fromHead) {
-    const auto downAt = [&](dui::Vec2 p) {
-        dui::PointerEvent e{};
-        e.pos = p; e.button = dui::PointerButton::Left;
-        OnCanvasDown(e);
-    };
-    const auto moveAt = [&](dui::Vec2 p) {
-        dui::PointerEvent e{};
-        e.pos = p;
-        OnCanvasMove(e);
-    };
-    const auto upAt = [&](dui::Vec2 p) {
-        dui::PointerEvent e{};
-        e.pos = p; e.button = dui::PointerButton::Left;
-        OnCanvasUp(e);
-    };
-    // 1) 框选 (500,400) → (1100,800)（抬起即 FinishSelection → 进 Marking）
-    downAt({ 500.f, 400.f });
-    moveAt({ 1100.f, 800.f });
-    upAt({ 1100.f, 800.f });
-    // 2) 选"线条"工具（对齐真实点击工具按钮后的状态）
-    tool_ = sc::Tool::Line;
-    if (toolbar_) toolbar_->SetTool(sc::Tool::Line);
-    if (subToolbar_) subToolbar_->SetTool(sc::Tool::Line);
-    ClearShapeSelection();
-    LayoutToolbar();
-    // 3) 画一条自由路径：按下 + 两段移动（尾端落在 (700,600)）
-    downAt({ 600.f, 500.f });
-    moveAt({ 700.f, 500.f });
-    moveAt({ 700.f, 600.f });
-    upAt({ 700.f, 600.f });
-    // 4) 悬停到要拖的那一端 → 夹点出现
-    const dui::Vec2 grip = fromHead ? dui::Vec2{ 600.f, 500.f } : dui::Vec2{ 700.f, 600.f };
-    const dui::Vec2 drag1 = fromHead ? dui::Vec2{ 560.f, 450.f } : dui::Vec2{ 760.f, 650.f };
-    const dui::Vec2 drag2 = fromHead ? dui::Vec2{ 520.f, 400.f } : dui::Vec2{ 800.f, 700.f };
-    moveAt(grip);
-    // 5) 在端点夹点按下 → 拖两段 → 抬起
-    BYTE kb[256] = {};
-    ::GetKeyboardState(kb);
-    BYTE saved = kb[VK_SHIFT];
-    kb[VK_SHIFT] = shift ? 0x80 : 0x00;
-    ::SetKeyboardState(kb);
-    downAt(grip);
-    moveAt(drag1);
-    moveAt(drag2);
-    upAt(drag2);
-    kb[VK_SHIFT] = saved;
-    ::SetKeyboardState(kb);
-    // 6) 返回被延伸的形状索引
-    for (int i = static_cast<int>(doc_.shapes.size()) - 1; i >= 0; --i)
-        if (doc_.shapes[i].tool == sc::Tool::Line) return i;
-    return -1;
+    sc::CommitTextEdit(text_, Root(), canvas_, doc_, ToolStyleOrNull(), Scale(), shapeLayer_,
+                       [this] { RefreshShapes(); UpdateShapeOverlay(); });
 }
 
 void MainWindow::DoPin() {
@@ -1429,58 +1050,45 @@ void MainWindow::DoPin() {
     Close();
 }
 
+// 保存 / 复制：离屏合成 + 写出 / 写剪贴板都走公共层（sc::ComposeAndSave /
+// sc::ComposeAndCopy），这里只提供纹理参数、窗口自己的保存对话框（带对话框深度
+// 计数：弹窗期间宿主失活不清编辑控件焦点）与成功后的退出码 / 关窗。
 void MainWindow::DoSave() {
-    if (doc_.base.empty()) return;
-    if (!doc_.ComposeForExport(*this, mark_->TextureId(), shot_->TextureId(),
-                               screen_.w, screen_.h, SelOriginPx()))
-        return;   // 离屏渲染 → 导出前合成一次
-    if (doc_.work.empty()) return;
-    // --path 指定了保存路径：不弹对话框，直接写入（目录自动取名，文件覆盖写）。
-    if (sc::HasSavePath()) {
-        sc::ImageFormat fmt = sc::ImageFormat::Png;
-        const std::wstring path = sc::ResolveSavePath(fmt);
-        if (!path.empty() && doc_.work.Save(path.c_str(), fmt)) {
-            sc::SetExitCode(sc::kExitSaveFile);
-            Close();
-        }
-        return;
-    }
-    static const dui::FileTypeFilter kFilters[] = {
-        { L"PNG 图片", L"*.png" }, { L"JPEG 图片", L"*.jpg" }, { L"BMP 图片", L"*.bmp" },
-    };
-    // 保存对话框预填默认文件名：YYMMDDHHmmSS毫秒.png（如 261223143005123.png）
-    const std::wstring defaultName = sc::TimestampFileName();
-    auto r = SaveFile(dui::SaveFileOptions{
-        .title = L"保存图片", .initialPath = defaultName.c_str(), .filters = kFilters,
-        .filterIndex = 0, .defaultExtension = L"png",
-    });
-    if (!r.IsOk()) return;
-    const dui::String& path = r.Value();
-    auto fmt = sc::ImageFormat::Png;
-    if (path.size() >= 4) {
-        dui::String ext = path.substr(path.size() - 4);
-        if (ext == L".jpg" || ext == L".jpeg") fmt = sc::ImageFormat::Jpeg;
-        else if (ext == L".bmp") fmt = sc::ImageFormat::Bmp;
-    }
-    if (doc_.work.Save(path.c_str(), fmt)) {
+    if (!mark_ || !shot_) return;
+    const bool ok = sc::ComposeAndSave(*this, doc_, mark_->TextureId(), shot_->TextureId(),
+                                       screen_.w, screen_.h, SelOriginPx(),
+                                       [this](const dui::SaveFileOptions& o) { return SaveFile(o); });
+    if (ok) {
         sc::SetExitCode(sc::kExitSaveFile);
         Close();
     }
 }
 
 void MainWindow::DoCopy() {
-    if (!doc_.ComposeForExport(*this, mark_->TextureId(), shot_->TextureId(),
-                               screen_.w, screen_.h, SelOriginPx()))
-        return;   // 离屏渲染 → 导出前合成一次
-    if (doc_.work.CopyToClipboard()) {
+    if (!mark_ || !shot_) return;
+    if (sc::ComposeAndCopy(*this, doc_, mark_->TextureId(), shot_->TextureId(),
+                           screen_.w, screen_.h, SelOriginPx())) {
         sc::SetExitCode(sc::kExitCopyClipboard);
         Close();
     }
 }
 
 bool MainWindow::OnClosing() {
-    // 拖拽框选 --cap:custom 结束时由 FinishSelection 走 DoSave/DoCopy 设置退出码；
-    // 其它关闭（如未指定原因）保持未定义，不覆盖已设置的原因。
+    // 退出码不在这里设：各退出路径（右键 / Esc / 关闭按钮 / 取色 / 保存 / 复制）已各自
+    // 调 sc::SetExitCode。这里只触发 onExit —— main.cpp 的回调在无钉窗时按
+    // sc::ExitCode() 结束进程，有钉窗则让钉窗继续。
     if (onExit) onExit();
     return true;
+}
+
+void MainWindow::OnDpiChanged(const dui::DpiChanged&) {
+    // DPI 变了：工具栏测量 / 工作区缓存失效，层样式按新客户区尺寸重算。
+    tbMeasureValid_ = false;
+    tbWaValid_ = false;
+    layersStyleValid_ = false;
+    if (stage_ == Stage::Marking) {
+        UpdateSelDip();     // 信息框按新缩放更新
+        LayoutLayers();
+        LayoutToolbar();
+    }
 }

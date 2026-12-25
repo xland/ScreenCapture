@@ -38,7 +38,6 @@ bool InRectBand(float x, float y, float l, float t, float r, float b, float half
 // 序号"嘴"三角形（图像像素，屏幕角坐标）：圆在嘴向 ±10° 开口，嘴尖伸出
 // r + r/3（对齐目标项目 ShapeNumber::makePath 的 localPoint(10°/350°) 连 tip）。
 void NumberBeak(const Shape& s, float r, float* px, float* py) {
-    constexpr float kPi = 3.14159265358979323846f;
     const float rad = s.angleDeg * kPi / 180.f;
     const float tr = r + r / 3.f;
     const float cx = float(s.x0), cy = float(s.y0);
@@ -130,17 +129,6 @@ bool Shape::HitPath(int x, int y, float scale) const {
         }
         return d <= outer && (inner <= 0.f || d >= inner);
     }
-    case Tool::Curve: {
-        if (pts.size() < 2) return false;
-        const float outer = std::max(1.f, float(width)) * 0.5f + dp;
-        const float inner = outer - 3.f * dp;
-        float minDist = 1e30f;
-        for (size_t i = 0; i + 1 < pts.size(); ++i) {
-            minDist = std::min(minDist, PointToSegment(fx, fy,
-                pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y));
-        }
-        return minDist <= outer && (inner <= 0.f || minDist >= inner);
-    }
     case Tool::Mosaic:
     case Tool::Eraser:
         if (filled) {
@@ -181,22 +169,12 @@ void Shape::ResizeFromBounds(const dui::Rect& from, const dui::Rect& to) {
     const auto mapY = [&](int v) {
         return static_cast<int>(std::lround(to.y + (v - from.y) * sy));
     };
-    switch (tool) {
-    case Tool::Number:
-        x0 = mapX(x0); y0 = mapY(y0);
-        width = std::max(8, static_cast<int>(std::lround(width * std::min(sx, sy))));
-        break;
-    case Tool::Text:
-        x0 = mapX(x0); y0 = mapY(y0);
-        width = std::max(10, static_cast<int>(std::lround(width * std::min(sx, sy))));
-        break;
-    default:
-        x0 = mapX(x0); y0 = mapY(y0); x1 = mapX(x1); y1 = mapY(y1);
-        for (auto& pt : pts) {
-            pt.x = static_cast<float>(mapX(static_cast<int>(pt.x)));
-            pt.y = static_cast<float>(mapY(static_cast<int>(pt.y)));
-        }
-        break;
+    // 只处理走包围盒 8 夹点缩放的形状（BoxResizeShape 为 true 才会进这里）；
+    // 序号/文本走锚点拖拽，到不了本函数。
+    x0 = mapX(x0); y0 = mapY(y0); x1 = mapX(x1); y1 = mapY(y1);
+    for (auto& pt : pts) {
+        pt.x = static_cast<float>(mapX(static_cast<int>(pt.x)));
+        pt.y = static_cast<float>(mapY(static_cast<int>(pt.y)));
     }
 }
 
@@ -241,7 +219,6 @@ std::vector<dui::Vec2> ShapeDraggersDip(const Shape& sh, const ShapeView& view) 
     case Tool::Number: {
         // 圆心 / 嘴尖 / 对面中点（目标项目 ShapeNumber 三个 dragger 同款）
         const float r = float(std::max(8, sh.width));
-        constexpr float kPi = 3.14159265358979323846f;
         const float rad = sh.angleDeg * kPi / 180.f;
         pt(float(sh.x0), float(sh.y0));
         const float tr = r + r / 3.f;
@@ -250,9 +227,8 @@ std::vector<dui::Vec2> ShapeDraggersDip(const Shape& sh, const ShapeView& view) 
         break;
     }
     case Tool::Text:
-    case Tool::Curve:
     default:
-        break;                            // 无夹点（目标项目文本/画笔同款）
+        break;                            // 无夹点（目标项目文本同款）
     }
     return out;
 }
@@ -328,7 +304,6 @@ bool DragShapeAnchor(Shape& sh, const Shape& backup, int handle, dui::Vec2 pPx,
             sh.x0 = int(std::lround(px));
             sh.y0 = int(std::lround(py));
         } else if (handle == 1) {   // 嘴尖 = 转向
-            constexpr float kPi = 3.14159265358979323846f;
             sh.angleDeg = std::atan2(py - float(backup.y0),
                                      px - float(backup.x0)) * 180.f / kPi;
         } else {                    // 对面中点 = 改半径（8..86 = 滑块值域）

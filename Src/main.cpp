@@ -4,7 +4,6 @@
 #include "PinnedWindow.h"
 
 #include <cwctype>
-#include <objbase.h>
 #include <shellapi.h>
 
 #pragma comment(lib, "shell32.lib")
@@ -111,48 +110,6 @@ sc::CaptureOptions ParseCaptureOptions() {
     return opt;
 }
 
-// 未指定 --path 时弹保存对话框（与主窗口保存同款：预填时间戳文件名）。
-bool SaveRasterWithDialog(const sc::Raster& img) {
-    // Common Item Dialog 需要 STA 单元与父窗口。
-    const HRESULT comHr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    struct ComGuard {
-        HRESULT hr;
-        ~ComGuard() { if (hr == S_OK) ::CoUninitialize(); }
-    } guard{comHr};
-    if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE) return false;
-    HWND owner = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1,
-                                   nullptr, nullptr, nullptr, nullptr);
-    if (owner == nullptr) return false;
-    static const dui::FileTypeFilter kFilters[] = {
-        { L"PNG 图片", L"*.png" }, { L"JPEG 图片", L"*.jpg" }, { L"BMP 图片", L"*.bmp" },
-    };
-    const std::wstring defaultName = sc::TimestampFileName();
-    auto r = dui::SaveFile(owner, dui::SaveFileOptions{
-        .title = L"保存图片", .initialPath = defaultName.c_str(), .filters = kFilters,
-        .filterIndex = 0, .defaultExtension = L"png",
-    });
-    ::DestroyWindow(owner);
-    if (!r.IsOk()) return false;
-    const dui::String& path = r.Value();
-    auto fmt = sc::ImageFormat::Png;
-    if (path.size() >= 4) {
-        const dui::String ext = path.substr(path.size() - 4);
-        if (ext == L".jpg" || ext == L".jpeg") fmt = sc::ImageFormat::Jpeg;
-        else if (ext == L".bmp") fmt = sc::ImageFormat::Bmp;
-    }
-    return img.Save(path.c_str(), fmt);
-}
-
-// 保存图像：--path 优先直接写入；未指定则弹保存对话框。
-bool SaveRaster(const sc::Raster& img) {
-    if (sc::HasSavePath()) {
-        sc::ImageFormat fmt = sc::ImageFormat::Png;
-        const std::wstring path = sc::ResolveSavePath(fmt);
-        return !path.empty() && img.Save(path.c_str(), fmt);
-    }
-    return SaveRasterWithDialog(img);
-}
-
 // 解析 --pin 参数：
 //   clipboard[,x,y]            — 钉住剪贴板图像
 //   file,"path"[,x,y]          — 钉住指定图像文件
@@ -256,7 +213,9 @@ int RunHeadlessCapture(const sc::CaptureOptions& cap) {
         sc::SetExitCode(sc::kExitCopyClipboard);
         return sc::kExitCopyClipboard;
     }
-    if (!SaveRaster(img)) return 1;
+    // 保存：--path 优先直接写入；未指定则弹保存对话框（无窗口路径 = 空 SaveDialogFn，
+    // 公共层内部建临时宿主窗口顶一下）。
+    if (!sc::SaveRasterFile(img, {})) return 1;
     sc::SetExitCode(sc::kExitSaveFile);
     return sc::kExitSaveFile;
 }
@@ -268,8 +227,15 @@ void SpawnPin(EditorDoc&& doc, dui::Rect selScreenPx) {
     auto pin = std::make_unique<PinnedWindow>(selScreenPx, std::move(doc));
     PinnedWindow* raw = pin.get();
     pin->onCloseRequest = [raw] {
-        std::erase_if(g_pins, [raw](const std::unique_ptr<PinnedWindow>& p) { return p.get() == raw; });
-        if (g_pins.empty() && (!g_main || !g_main->IsVisible())) g_app->Quit(sc::ExitCode());
+        // 不能在 onCloseRequest（OnClosing 调用链）栈内 erase_if：它当场析构窗口，
+        // 返回 DUI NativeWindow 后的 DestroyWindow → WM_DESTROY → rec->window->native_
+        // 写的是已释放内存（DUI/App/App.cpp 对此模式有明确警告）。投递到 UI 队列，
+        // 等关闭链路走完下一轮 Drain 再销毁。
+        const dui::Window* w = raw;   // 只捕获地址值，不触碰对象（此刻还活着）
+        dui::Dispatcher::Shared().Post([w] {
+            std::erase_if(g_pins, [w](const std::unique_ptr<PinnedWindow>& p) { return p.get() == w; });
+            if (g_pins.empty() && (!g_main || !g_main->IsVisible())) g_app->Quit(sc::ExitCode());
+        });
     };
     g_pins.push_back(std::move(pin));
     g_app->AddWindow(*raw);

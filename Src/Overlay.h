@@ -10,9 +10,9 @@ struct Overlay : dui::Panel {
     bool drawMask = true;       // false = 只画把手（钉窗里标记选中的形状）
     bool showLabel = true;      // false = 不画尺寸标签
     dui::Rect selDip{};         // 选区/形状包围盒（客户区 DIP）
-    // 形状专属夹点（客户区 DIP，MainWindow::ShapeDraggersDip 生成）：非空时
-    // OnPaint/HitHandle 用这组点压过默认 8 夹点（对齐目标项目各 Shape::draggers
-    // 的数量与位置）；空 = 默认 8 个包围盒夹点。
+    // 形状专属夹点（客户区 DIP，UpdateShapeOverlay 经 sc::ShapeDraggersDip 生成）：
+    // showHandles = !handles.empty()，空 = 不画不命中（两窗口的 shapeOverlay_ 都是
+    // 这个约定；选区遮罩 overlay_ 不开把手）。
     std::vector<dui::Vec2> handles;
 
     void OnPaint(dui::graphics::Painter& p, const dui::StyleContext& ctx, float scale) override;
@@ -27,6 +27,19 @@ struct Overlay : dui::Panel {
 private:
     dui::Panel* label_ = nullptr;    // 信息框盒（背景/圆角/flex 居中容器）
     dui::Text* labelText_ = nullptr; // 盒内文本
+    // UpdateLabel 的缓存（拖选区时每帧调用）：
+    // 文本只在数字真的变了才 SetText；宽度只取决于各数字的位数与符号，用"预算串"
+    //（把每个数字换成等位数 '9'）量一次 DWrite 文本宽，位数不变时拖动期间不再测量。
+    std::wstring labelTextCache_;
+    std::wstring labelBudget_;
+    float labelBudgetScale_ = 0.f;
+    float labelTextWDip_ = 0.f;
+    bool labelBudgetValid_ = false;
+    bool labelHidden_ = true;
+    // 上次下发给 label_ 的几何（左上角 + 宽度）：全同且可见时跳过 SetStyle。
+    dui::Vec2 labelGeom_{};
+    float labelGeomW_ = 0.f;
+    bool labelGeomValid_ = false;
 };
 
 // 选区8个把手的 DIP 中心点（顺序同 Overlay::HitHandle）。

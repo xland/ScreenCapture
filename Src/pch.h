@@ -8,8 +8,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
-#include <optional>
-#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
