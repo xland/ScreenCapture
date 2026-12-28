@@ -21,7 +21,7 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "LiuXiaolun"
+            VALUE "LegalCopyright", "LiuXiaolun"
             VALUE "FileDescription", "ScreenCapture"
             VALUE "FileVersion", "2.6.0.0"
             VALUE "InternalName", "ScreenCapture.exe"
