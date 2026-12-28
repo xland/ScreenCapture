@@ -32,7 +32,7 @@ struct EditorDoc {
     bool CanUndo() const noexcept { return historyIndex > 0; }
     bool CanRedo() const noexcept { return historyIndex + 1 < history.size(); }
 
-    // 由 base + shapes（可选地叠加一个草稿形状）重建 work —— **仅导出前调用**。
+    // 由 base + shapes 重建 work —— **仅导出前调用**。
     // 编辑期不需要合成图：标记由 GPU 画在底图之上。
     //
     // 走**离屏渲染**（GPU）：底图 + 形状用与屏幕完全相同的 ShapeRenderer 映射
@@ -43,6 +43,5 @@ struct EditorDoc {
     // 与屏幕完全一致 → 导出与屏幕同源。导出恒为选区图像像素 1:1。
     bool ComposeForExport(dui::Window& win, uint32_t baseTexId,
                            uint32_t srcTexId, int srcTexW, int srcTexH,
-                           dui::Vec2 srcOriginPx,
-                           const sc::Shape* draft = nullptr);
+                           dui::Vec2 srcOriginPx);
 };

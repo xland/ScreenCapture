@@ -110,7 +110,6 @@ public:
 
 private:
     static constexpr float kBtn = 32.f;
-    static constexpr dui::Color kBorder = 0xFFA8A8A8;
 
     dui::Panel* content_ = nullptr;
     dui::Panel* toggleBtn_ = nullptr;

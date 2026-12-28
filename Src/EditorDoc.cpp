@@ -2,6 +2,12 @@
 #include "EditorDoc.h"
 #include "ShapeRenderer.h"     // sc::EmitShapes / ShapeRenderCtx（导出与屏幕同一份映射）
 
+namespace {
+// 撤销历史最多保留 68 步；history[0] 是初始空文档，另占一格。
+// 超出时丢弃最旧快照，避免长笔画自由路径使内存无上限增长。
+constexpr size_t kMaxUndoSteps = 68;
+}  // namespace
+
 void EditorDoc::SetBase(sc::Raster&& img) {
     base.Assign(img);
     shapes.clear();
@@ -15,6 +21,11 @@ void EditorDoc::SetBase(sc::Raster&& img) {
 void EditorDoc::Commit() {
     history.resize(historyIndex + 1);
     history.push_back({ shapes, numberCounter });
+    const size_t maxSnapshots = kMaxUndoSteps + 1;
+    if (history.size() > maxSnapshots) {
+        history.erase(history.begin(),
+                      history.begin() + static_cast<std::ptrdiff_t>(history.size() - maxSnapshots));
+    }
     historyIndex = history.size() - 1;
 }
 
@@ -63,8 +74,7 @@ bool EditorDoc::Redo() {
 // 不再有"CPU 再实现一遍几何"的第二套代码。
 bool EditorDoc::ComposeForExport(dui::Window& win, uint32_t baseTexId,
                                  uint32_t srcTexId, int srcTexW, int srcTexH,
-                                 dui::Vec2 srcOriginPx,
-                                 const sc::Shape* draft) {
+                                 dui::Vec2 srcOriginPx) {
     if (base.empty()) return false;
     const uint32_t w = static_cast<uint32_t>(base.w);
     const uint32_t h = static_cast<uint32_t>(base.h);
@@ -90,7 +100,7 @@ bool EditorDoc::ComposeForExport(dui::Window& win, uint32_t baseTexId,
         ctx.srcTexH = srcTexH;
         ctx.srcOriginPx = srcOriginPx;
         if (!underlays.samples.empty()) ctx.mosaicSamples = &underlays.samples;
-        sc::EmitShapes(p, shapes, draft, ctx);
+        sc::EmitShapes(p, shapes, nullptr, ctx);
     }, bmp);
     if (!ok) return false;
     work.w = base.w;
